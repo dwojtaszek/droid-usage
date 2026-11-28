@@ -2,13 +2,14 @@
 
 ![droid-usage running against sample data](docs/demo.gif)
 
-`droid-usage` prints a usage report for five coding agents, read from their local session logs:
+`droid-usage` prints a usage report for six coding agents, read from their local session logs:
 
 - **Droid**, Factory's CLI (`~/.factory/sessions`)
 - **OpenCode** (`~/.local/share/opencode/opencode.db`)
 - **Codex CLI** (`~/.codex/sessions` and `~/.codex/archived_sessions`)
 - **Pi** (`~/.pi/agent/sessions`)
 - **agy**, the Antigravity CLI (`~/.gemini/antigravity-cli`)
+- **Cursor Agent**, Cursor's CLI (`~/.cursor/chats`)
 
 The report shows totals by source, a weekly trend, cost and tokens per model, and the top projects. The demo above runs `droid-usage --offline` on the anonymized fixtures in `tests/golden/home`.
 
@@ -34,6 +35,7 @@ Nothing is uploaded. The program reads local files, and it makes those two GET r
 - **OpenCode** and **agy** sessions use the cost recorded in the session when there is one. Otherwise they use the LiteLLM price.
 - **Codex CLI** sessions use the LiteLLM list price as an estimate, not subscription charges. Cached input is counted separately; reasoning is already included in output. A session that switches models uses its latest model. Custom `CODEX_HOME` directories are not read.
 - **Pi** sessions sum usage across message, usage, compaction, and branch-summary entries (including branched or compacted history), and use the positive cost recorded in the session when there is one; otherwise they use the LiteLLM price. Reasoning is already included in output. A session that switches models uses its latest model. Custom `PI_CODING_AGENT_DIR` and `PI_CODING_AGENT_SESSION_DIR` directories are not read.
+- **Cursor Agent** CLI sessions are read from `~/.cursor/chats` (skipping child subagent stores). A session that switches models uses its latest model. Cursor Agent CLI does not store local token counts or costs, so sessions are counted with `0` usage and `-` cost.
 - A session with an unknown model counts toward tokens but not cost. The report says how many sessions this affects.
 
 ## Development

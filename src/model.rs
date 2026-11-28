@@ -18,16 +18,19 @@ pub enum Source {
     Codex,
     /// Pi sessions under `~/.pi/agent/sessions`.
     Pi,
+    /// Cursor Agent CLI sessions under `~/.cursor/chats`.
+    Cursor,
 }
 
 impl Source {
     /// Every supported source, in canonical read order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Droid,
         Self::OpenCode,
         Self::Agy,
         Self::Codex,
         Self::Pi,
+        Self::Cursor,
     ];
 
     /// Canonical lowercase name of this source, used in warnings and reports.
@@ -39,6 +42,7 @@ impl Source {
             Self::Agy => "agy",
             Self::Codex => "codex",
             Self::Pi => "pi",
+            Self::Cursor => "cursor",
         }
     }
 }

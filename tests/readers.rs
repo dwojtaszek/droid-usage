@@ -7,7 +7,7 @@ use std::path::Path;
 
 use common::ScratchDir;
 use droid_usage::prices::{self, PriceBook};
-use droid_usage::{agy, droid, multipliers, opencode, pricing};
+use droid_usage::{agy, cursor, droid, multipliers, opencode, pricing};
 use jiff::Timestamp;
 use jiff::civil::Date;
 use rusqlite::{Connection, params};
@@ -298,4 +298,55 @@ fn droid_sessions_are_priced_with_the_snapshot_in_effect_when_they_started() {
     let expected = (10.0 * 1e-6 + 5.0 * 4e-6 + 2.0 * 1e-7 + 1.25e-6) * 2.0;
     let cost = sessions[0].cost_usd.unwrap();
     assert!((cost - expected).abs() < 1e-12, "cost was {cost}");
+}
+
+#[test]
+fn cursor_reads_top_level_sessions_and_skips_subagents() {
+    let root = ScratchDir::new("cursor");
+    let chat = root.join("ws-hash/session-1");
+    fs::create_dir_all(&chat).unwrap();
+    let conn = Connection::open(chat.join("store.db")).unwrap();
+    conn.execute_batch("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);")
+        .unwrap();
+    let to_hex = |text: &str| {
+        let mut out = String::with_capacity(text.len() * 2);
+        for byte in text.bytes() {
+            use std::fmt::Write;
+            let _ = write!(out, "{byte:02x}");
+        }
+        out
+    };
+    let meta_json = r#"{"createdAt":1795807484396,"lastUsedModel":"grok-4.6"}"#;
+    let _ = conn
+        .execute(
+            "INSERT INTO meta (key, value) VALUES ('0', ?1)",
+            [to_hex(meta_json)],
+        )
+        .unwrap();
+    drop(conn);
+    write(&chat.join("meta.json"), r#"{"cwd":"/work/cursor-proj"}"#);
+
+    let sub = root.join("ws-hash/subagent-1");
+    fs::create_dir_all(&sub).unwrap();
+    let conn = Connection::open(sub.join("store.db")).unwrap();
+    conn.execute_batch("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);")
+        .unwrap();
+    let sub_json = r#"{"createdAt":1795807485000,"subagentInfo":{"parent":"session-1"}}"#;
+    let _ = conn
+        .execute(
+            "INSERT INTO meta (key, value) VALUES ('0', ?1)",
+            [to_hex(sub_json)],
+        )
+        .unwrap();
+    drop(conn);
+
+    let read = cursor::read_sessions(&root).unwrap();
+    assert_eq!(read.sessions.len(), 1);
+    assert_eq!(read.skipped, 0);
+    assert_eq!(read.sessions[0].source.as_str(), "cursor");
+    assert_eq!(
+        read.sessions[0].project.as_deref(),
+        Some("/work/cursor-proj")
+    );
+    assert_eq!(read.sessions[0].model.as_deref(), Some("grok-4.6"));
 }
