@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Builds the anonymized golden fixtures under tests/golden/home from real session files.
 
 Run from the repository root, with the real home folder:
@@ -79,8 +78,8 @@ def write_json(path, value):
 
 def parse_time(text):
     try:
-        return datetime.fromisoformat(text.replace("Z", "+00:00"))
-    except (AttributeError, ValueError):
+        return datetime.fromisoformat(text)
+    except (TypeError, ValueError):
         return None
 
 
@@ -183,8 +182,7 @@ def droid(home, out, projects, summary):
 def write_lines(path, lines):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8") as handle:
-        for line in lines:
-            handle.write(json.dumps(line) + "\n")
+        handle.writelines(json.dumps(line) + "\n" for line in lines)
 
 
 def write_text(path, text):

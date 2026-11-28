@@ -23,11 +23,13 @@ pub fn price_sessions(sessions: &mut [Session], prices: &PriceBook, multipliers:
             let Some(rate) = prices.exact_rate_at(key, session.started) else {
                 continue;
             };
-            session.cost_usd = Some(prices::cost_usd(&session.tokens, &rate) * multiplier);
+            session.cost_usd = Some(prices::cost_usd(&session.tokens, &rate) * multiplier)
+                .filter(|c| c.is_finite());
         } else if session.cost_usd.is_none()
             && let Some(rate) = prices.rate_at(model, session.started)
         {
-            session.cost_usd = Some(prices::cost_usd(&session.tokens, &rate));
+            session.cost_usd =
+                Some(prices::cost_usd(&session.tokens, &rate)).filter(|c| c.is_finite());
         }
     }
 }
@@ -228,5 +230,24 @@ mod tests {
         let mut s = session(Source::Droid, Some("gpt-5.6-sol"), last_day, None);
         price_sessions(std::slice::from_mut(&mut s), &prices, &multipliers);
         assert!((s.cost_usd.unwrap() - 2.0 * 1.6).abs() < 1e-9);
+    }
+
+    #[test]
+    fn non_finite_computed_costs_leave_sessions_unpriced() {
+        let prices = list_book(at(10, 1, 0), &[("gpt-5.6-sol", f64::MAX)]);
+        let multipliers = MultiplierBook::new(vec![parse_page(SAMPLE_PAGE, at(10, 1, 0)).unwrap()]);
+        let mut sessions = [
+            session(Source::Droid, Some("gpt-5.6-sol"), at(10, 2, 0), None),
+            session(Source::Agy, Some("gpt-5.6-sol"), at(10, 2, 0), None),
+        ];
+        price_sessions(&mut sessions, &prices, &multipliers);
+        assert_eq!(
+            sessions[0].cost_usd, None,
+            "an overflowed Droid cost stays None instead of inf"
+        );
+        assert_eq!(
+            sessions[1].cost_usd, None,
+            "an overflowed list-price cost stays None instead of inf"
+        );
     }
 }

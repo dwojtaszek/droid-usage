@@ -29,10 +29,17 @@ lib_filters=()
 integration_tests=()
 while IFS= read -r file; do
     case $file in
-        src/main.rs) integration_tests+=(binary) ;;
+        src/main.rs) integration_tests+=(binary architecture) ;;
         src/lib.rs | src/testing.rs | src/*/*) run_all=1 ;;
-        src/droid-list-keys.tsv) lib_filters+=(multipliers:: pricing::) ;;
-        src/*.rs) lib_filters+=("$(basename "$file" .rs)::") ;;
+        src/droid-list-keys.tsv)
+            lib_filters+=(multipliers:: pricing::)
+            integration_tests+=(architecture)
+            ;;
+        src/*.rs)
+            lib_filters+=("$(basename "$file" .rs)::")
+            integration_tests+=(architecture)
+            ;;
+        tests/golden/anonymize.py) integration_tests+=(architecture) ;;
         tests/golden/*) integration_tests+=(binary) ;;
         tests/common/*) integration_tests+=(binary readers) ;;
         tests/*.rs) integration_tests+=("$(basename "$file" .rs)") ;;
@@ -41,7 +48,8 @@ while IFS= read -r file; do
     esac
 done <<<"$changed"
 
-run_step "shellcheck" shellcheck scripts/*.sh
+run_step "shellcheck" shellcheck -x scripts/*.sh
+run_step "python checks" check_python
 run_step "gate self-test" env DROID_USAGE_GATE_SNAPSHOT=1 scripts/selftest-gates.sh
 
 rust_changes=$((run_all + ${#lib_filters[@]} + ${#integration_tests[@]}))

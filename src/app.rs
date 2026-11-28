@@ -10,19 +10,11 @@ use std::path::{Path, PathBuf};
 use jiff::Timestamp;
 use jiff::civil::Date;
 
+pub use crate::cli::Mode;
 use crate::download::Downloads;
 use crate::model::{self, Session, Source};
 use crate::snapshots::Loaded;
 use crate::{agy, codex, droid, multipliers, opencode, pi, prices, pricing, refresh, report};
-
-/// Whether prices are refreshed before the report. `--offline` selects `Offline`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Mode {
-    /// Refresh the saved prices when they are older than a day.
-    Online,
-    /// Use the saved snapshots only.
-    Offline,
-}
 
 impl Mode {
     /// Pairs this CLI mode with a download callback for online runs.
@@ -94,7 +86,25 @@ pub const fn use_color(stdout: Stdout, no_color: NoColor) -> report::Colors {
     }
 }
 
-type SourceReader = fn(&Path) -> Result<model::Read, String>;
+fn read_source(source: Source, home: &Path) -> Result<model::Read, String> {
+    match source {
+        Source::Droid => {
+            droid::read_sessions(&home.join(".factory/sessions")).map_err(|error| error.to_string())
+        }
+        Source::OpenCode => {
+            opencode::read_sessions(&home.join(".local/share/opencode/opencode.db"))
+                .map_err(|error| error.to_string())
+        }
+        Source::Agy => agy::read_sessions(&home.join(".gemini/antigravity-cli"))
+            .map_err(|error| error.to_string()),
+        Source::Codex => {
+            codex::read_sessions(&home.join(".codex")).map_err(|error| error.to_string())
+        }
+        Source::Pi => {
+            pi::read_sessions(&home.join(".pi/agent/sessions")).map_err(|error| error.to_string())
+        }
+    }
+}
 
 /// Runs the report. The report goes to `out`. Warnings go to `err`. `since`, when present, keeps only the sessions that started on or after that UTC date.
 ///
@@ -116,28 +126,9 @@ where
     let dirs = SnapshotDirs::under(home);
 
     let mut sessions: Vec<Session> = Vec::new();
-    let readers: [(Source, &str, SourceReader); 5] = [
-        (Source::Droid, ".factory/sessions", |path| {
-            droid::read_sessions(path).map_err(|error| error.to_string())
-        }),
-        (
-            Source::OpenCode,
-            ".local/share/opencode/opencode.db",
-            |path| opencode::read_sessions(path).map_err(|error| error.to_string()),
-        ),
-        (Source::Agy, ".gemini/antigravity-cli", |path| {
-            agy::read_sessions(path).map_err(|error| error.to_string())
-        }),
-        (Source::Codex, ".codex", |path| {
-            codex::read_sessions(path).map_err(|error| error.to_string())
-        }),
-        (Source::Pi, ".pi/agent/sessions", |path| {
-            pi::read_sessions(path).map_err(|error| error.to_string())
-        }),
-    ];
-    for (source, rel_path, read) in readers {
+    for source in Source::ALL {
         if let Some(warning) =
-            model::add_source(source.as_str(), read(&home.join(rel_path)), &mut sessions)
+            model::add_source(source.as_str(), read_source(source, home), &mut sessions)
         {
             warn(err, warning);
         }

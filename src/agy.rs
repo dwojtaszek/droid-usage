@@ -21,9 +21,12 @@ const MODEL_PREFIXES: [&str; 3] = ["gemini-", "claude-", "gpt-"];
 ///
 /// Returns an error when the `brain` folder under `root` cannot be read.
 pub fn read_sessions(root: &Path) -> io::Result<Read> {
+    let mut dirs: Vec<_> = std::fs::read_dir(root.join("brain"))?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<io::Result<_>>()?;
+    dirs.sort();
     let mut read = Read::default();
-    for entry in std::fs::read_dir(root.join("brain"))? {
-        let dir = entry?.path();
+    for dir in dirs {
         let Some(id) = dir.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
@@ -277,6 +280,31 @@ mod tests {
             model_from_conn(&conn).unwrap().as_deref(),
             Some("claude-fable-5"),
             "the model comes from the row with the lowest index"
+        );
+    }
+
+    #[test]
+    fn read_sessions_returns_conversations_in_sorted_folder_order() {
+        let root = crate::testing::ScratchDir::new("agy-sorted-order");
+        for (id, ts, input) in [
+            ("conv-c", "2026-10-05T15:00:00Z", 3),
+            ("conv-a", "2026-10-05T15:01:00Z", 1),
+            ("conv-b", "2026-10-05T15:02:00Z", 2),
+        ] {
+            let logs = root.join(format!("brain/{id}/.system_generated/logs"));
+            std::fs::create_dir_all(&logs).unwrap();
+            std::fs::write(
+                logs.join("transcript.jsonl"),
+                format!(r#"{{"created_at":"{ts}","input_tokens":{input}}}"#),
+            )
+            .unwrap();
+        }
+        let read = read_sessions(&root).unwrap();
+        let inputs: Vec<u64> = read.sessions.iter().map(|s| s.tokens.input).collect();
+        assert_eq!(
+            inputs,
+            [1, 2, 3],
+            "conversations are returned in sorted folder order"
         );
     }
 

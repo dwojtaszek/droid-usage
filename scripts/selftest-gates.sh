@@ -203,6 +203,13 @@ with patch.dict(main.__globals__, {"list_keys": lambda: [("glm-5.1", "old"), ("a
 PYTHON
 check "retired models still require a list price" 0 "$?"
 
+check_python >/dev/null 2>&1
+check "check_python passes on valid scripts" 0 "$?"
+printf 'def broken(:\n' >scripts/bad.py
+check_python >/dev/null 2>&1
+check "check_python fails on invalid syntax" 1 "$?"
+rm -f scripts/bad.py
+
 echo
 if ((${#failures[@]})); then
     echo "FAILED: ${failures[*]}"
