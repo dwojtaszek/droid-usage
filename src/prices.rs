@@ -11,7 +11,7 @@ use std::path::Path;
 use jiff::Timestamp;
 use serde_json::{Map, Value, json};
 
-use crate::model::{Tokens, count_f64, parse_timestamp};
+use crate::model::{Tokens, count_f64, format_utc_timestamp, parse_timestamp};
 use crate::snapshots::{Loaded, Refresh, read_book, save_if_changed, snapshot_in_effect};
 
 /// The price table this module reads.
@@ -153,7 +153,7 @@ impl Snapshot {
             })
             .collect();
         json!({
-            "fetched": self.fetched.strftime("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            "fetched": format_utc_timestamp(self.fetched),
             "rates": rates,
         })
     }

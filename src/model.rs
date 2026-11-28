@@ -5,7 +5,7 @@ use std::fmt;
 use jiff::Timestamp;
 use jiff::civil::Date;
 
-/// Where a session was recorded.
+/// Where a session was recorded. Update [`Source::ALL`] when adding a variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Source {
     /// Droid CLI sessions under `~/.factory/sessions`.
@@ -21,6 +21,15 @@ pub enum Source {
 }
 
 impl Source {
+    /// Every supported source, in canonical read order.
+    pub const ALL: [Self; 5] = [
+        Self::Droid,
+        Self::OpenCode,
+        Self::Agy,
+        Self::Codex,
+        Self::Pi,
+    ];
+
     /// Canonical lowercase name of this source, used in warnings and reports.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -136,6 +145,12 @@ pub fn add_source<E: fmt::Display>(
 /// Keeps only the sessions that started on or after `since`, compared as UTC dates. A session at exactly UTC midnight of `since` is kept.
 pub fn retain_since(sessions: &mut Vec<Session>, since: Date) {
     sessions.retain(|session| session.started.to_zoned(jiff::tz::TimeZone::UTC).date() >= since);
+}
+
+/// Formats a UTC timestamp at whole-second RFC 3339 precision (`YYYY-MM-DDTHH:MM:SSZ`).
+#[must_use]
+pub(crate) fn format_utc_timestamp(timestamp: Timestamp) -> String {
+    timestamp.strftime("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
 /// Parses an RFC 3339 timestamp into UTC. Leap seconds use Jiff's mapping to second 59.
@@ -429,6 +444,24 @@ mod tests {
         assert_eq!(parse_timestamp("2026-10-02t12:30:04.123z"), utc);
         assert_eq!(parse_timestamp("2026-10-02 14:30:04.123+02:00"), utc);
         assert_eq!(parse_timestamp("2026-10-02T12:30:04.1230000001Z"), utc);
+    }
+
+    #[test]
+    fn format_utc_timestamp_round_trips_whole_seconds() {
+        let time = parse_timestamp("2026-10-02T12:30:04Z").unwrap();
+        let formatted = format_utc_timestamp(time);
+        assert_eq!(formatted, "2026-10-02T12:30:04Z");
+        assert_eq!(parse_timestamp(&formatted), Some(time));
+    }
+
+    #[test]
+    fn source_all_lists_every_distinct_source_with_matching_display() {
+        let names: Vec<&str> = Source::ALL.iter().map(|source| source.as_str()).collect();
+        let unique: std::collections::BTreeSet<&str> = names.iter().copied().collect();
+        assert_eq!(unique.len(), Source::ALL.len());
+        for source in Source::ALL {
+            assert_eq!(source.to_string(), source.as_str());
+        }
     }
 
     proptest! {

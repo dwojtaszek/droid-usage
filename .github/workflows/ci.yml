@@ -30,13 +30,14 @@ jobs:
       - name: Gate checks
         run: |
           set -euo pipefail
-          shellcheck scripts/*.sh
+          shellcheck -x scripts/*.sh
           scripts/selftest-gates.sh
           cargo fmt --check
           cargo clippy --locked --all-targets --all-features -- -D warnings
           (
             source scripts/common.sh
-            test_env cargo test --locked -q &&
+            check_python &&
+              test_env cargo test --locked -q &&
               check_test_count &&
               check_docs
           )

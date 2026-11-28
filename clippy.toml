@@ -4,6 +4,10 @@ allow-panic-in-tests = true
 # Private application (publish = false): do not suppress signature lints on pub items.
 avoid-breaking-exported-api = false
 enforce-iter-loop-reborrow = true
+cognitive-complexity-threshold = 15
+too-many-arguments-threshold = 7
+too-many-lines-threshold = 95
+excessive-nesting-threshold = 4
 
 disallowed-types = [
     { path = "std::collections::HashMap", reason = "use BTreeMap so iteration and output order stay deterministic" },
@@ -12,10 +16,16 @@ disallowed-types = [
 
 disallowed-methods = [
     { path = "jiff::Timestamp::now", reason = "pass now: Timestamp from main so library code and tests stay deterministic" },
+    { path = "jiff::Zoned::now", reason = "pass now: Timestamp from main so library code and tests stay deterministic" },
+    { path = "jiff::tz::TimeZone::system", reason = "use explicit UTC time zones so results stay independent of host timezone" },
     { path = "std::time::SystemTime::now", reason = "pass a clock from main so library code and tests stay deterministic" },
     { path = "std::env::var", reason = "read environment variables only in main and pass values into the library" },
     { path = "std::env::var_os", reason = "read environment variables only in main and pass values into the library" },
     { path = "std::env::vars", reason = "read environment variables only in main and pass values into the library" },
     { path = "std::env::vars_os", reason = "read environment variables only in main and pass values into the library" },
     { path = "std::env::home_dir", reason = "deprecated; read HOME in main and pass &Path into the library" },
+    { path = "std::env::current_dir", reason = "pass paths explicitly instead of reading process-global working directory" },
+    { path = "std::env::current_exe", reason = "pass paths explicitly instead of inspecting the current executable" },
+    { path = "std::env::set_current_dir", reason = "never mutate process-global working directory" },
+    { path = "std::process::exit", reason = "return Result from main instead of terminating the process abruptly" },
 ]

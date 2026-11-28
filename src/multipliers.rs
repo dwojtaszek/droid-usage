@@ -12,7 +12,7 @@ use jiff::Timestamp;
 use jiff::civil::Date;
 use serde_json::{Map, Value, json};
 
-use crate::model::parse_timestamp;
+use crate::model::{format_utc_timestamp, parse_timestamp};
 use crate::snapshots::{Loaded, Refresh, read_book, save_if_changed, snapshot_in_effect};
 
 /// The models page this module reads.
@@ -215,7 +215,7 @@ impl Snapshot {
             })
             .collect();
         json!({
-            "fetched": self.fetched.strftime("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            "fetched": format_utc_timestamp(self.fetched),
             "models": models,
         })
     }

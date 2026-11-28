@@ -8,7 +8,7 @@ use jiff::SignedDuration;
 use jiff::Timestamp;
 use serde_json::Value;
 
-use crate::model::parse_timestamp;
+use crate::model::{format_utc_timestamp, parse_timestamp};
 
 /// How long a check stays fresh before the report downloads the table again.
 const MAX_AGE_HOURS: i64 = 24;
@@ -131,18 +131,21 @@ pub(crate) fn snapshot_in_effect<S>(
 ///
 /// Returns an error when `dir` cannot be created or written.
 pub(crate) fn write_snapshot(dir: &Path, fetched: Timestamp, json: &Value) -> io::Result<Refresh> {
+    write_atomic(dir, &snapshot_file_name(fetched), &json.to_string())?;
+    Ok(Refresh::Updated)
+}
+
+/// Writes `text` to `dir/name` via a synced temp file and rename so a crash never leaves a partial file.
+fn write_atomic(dir: &Path, name: &str, text: &str) -> io::Result<()> {
     fs::create_dir_all(dir)?;
-    let name = snapshot_file_name(fetched);
     // The temp name ends in `.tmp`, so `read_snapshots` never reads it.
     let temp = dir.join(format!(".{name}.tmp"));
-    let result =
-        write_synced(&temp, &json.to_string()).and_then(|()| fs::rename(&temp, dir.join(&name)));
+    let result = write_synced(&temp, text).and_then(|()| fs::rename(&temp, dir.join(name)));
     if result.is_err() {
         // Best effort: a leftover temp file is ignored by readers.
         let _ = fs::remove_file(&temp);
     }
-    result?;
-    Ok(Refresh::Updated)
+    result
 }
 
 fn write_synced(path: &Path, text: &str) -> io::Result<()> {
@@ -185,11 +188,7 @@ pub fn is_stale(dir: &Path, now: Timestamp) -> bool {
 ///
 /// Returns an error when `dir` cannot be written.
 pub fn record_check(dir: &Path, now: Timestamp) -> io::Result<()> {
-    fs::create_dir_all(dir)?;
-    fs::write(
-        dir.join(CHECKED_FILE),
-        now.strftime("%Y-%m-%dT%H:%M:%SZ").to_string(),
-    )
+    write_atomic(dir, CHECKED_FILE, &format_utc_timestamp(now))
 }
 
 #[cfg(test)]

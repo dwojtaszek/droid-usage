@@ -5,7 +5,14 @@ use std::fmt::{self, Display};
 
 use jiff::civil::Date;
 
-use crate::app::Mode;
+/// Whether prices are refreshed before the report. `--offline` selects `Offline`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Refresh the saved prices when they are older than a day.
+    Online,
+    /// Use the saved snapshots only.
+    Offline,
+}
 
 /// Parsed command-line arguments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
