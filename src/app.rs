@@ -14,7 +14,9 @@ pub use crate::cli::Mode;
 use crate::download::Downloads;
 use crate::model::{self, Session, Source};
 use crate::snapshots::Loaded;
-use crate::{agy, codex, droid, multipliers, opencode, pi, prices, pricing, refresh, report};
+use crate::{
+    agy, codex, cursor, droid, multipliers, opencode, pi, prices, pricing, refresh, report,
+};
 
 impl Mode {
     /// Pairs this CLI mode with a download callback for online runs.
@@ -102,6 +104,9 @@ fn read_source(source: Source, home: &Path) -> Result<model::Read, String> {
         }
         Source::Pi => {
             pi::read_sessions(&home.join(".pi/agent/sessions")).map_err(|error| error.to_string())
+        }
+        Source::Cursor => {
+            cursor::read_sessions(&home.join(".cursor/chats")).map_err(|error| error.to_string())
         }
     }
 }
@@ -599,6 +604,67 @@ mod tests {
         assert!(
             !String::from_utf8(out).unwrap().contains("pi-since"),
             "a session before the since date is dropped"
+        );
+    }
+
+    #[test]
+    fn cursor_sessions_appear_in_the_report() {
+        let home = ScratchDir::new("app-cursor");
+        let dirs = SnapshotDirs::under(&home);
+        apply(
+            &dirs.prices,
+            &dirs.multipliers,
+            at(),
+            SAMPLE_TABLE,
+            SAMPLE_PAGE,
+        )
+        .unwrap();
+
+        let chat_dir = home.join(".cursor/chats/ws-1/sess-1");
+        fs::create_dir_all(&chat_dir).unwrap();
+        let conn = rusqlite::Connection::open(chat_dir.join("store.db")).unwrap();
+        conn.execute_batch("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);")
+            .unwrap();
+        let meta_json = r#"{"createdAt":1795807484396,"lastUsedModel":"gpt-5.6-sol"}"#;
+        let mut hex = String::with_capacity(meta_json.len() * 2);
+        for byte in meta_json.bytes() {
+            use std::fmt::Write;
+            let _ = write!(hex, "{byte:02x}");
+        }
+        let _ = conn
+            .execute("INSERT INTO meta (key, value) VALUES ('0', ?1)", [hex])
+            .unwrap();
+        drop(conn);
+        fs::write(chat_dir.join("meta.json"), r#"{"cwd":"/work/cursor-app"}"#).unwrap();
+
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        run(
+            &home,
+            SourceRefresh::offline(),
+            None,
+            at(),
+            Colors::Off,
+            &mut out,
+            &mut err,
+        )
+        .unwrap();
+        let report = String::from_utf8(out).unwrap();
+        let cursor_row = report
+            .lines()
+            .find(|line| line.contains("cursor") && !line.contains("/work/cursor-app"))
+            .expect("report includes cursor source row");
+        assert_eq!(
+            cursor_row.split(['│', '┆']).nth(5).map(str::trim),
+            Some("-"),
+            "cursor row must show `-` cost instead of 0.00: {cursor_row}"
+        );
+        assert!(
+            report.contains("gpt-5.6-sol"),
+            "report includes cursor model: {report}"
+        );
+        assert!(
+            report.contains("/work/cursor-app"),
+            "report includes cursor project: {report}"
         );
     }
 }

@@ -13,7 +13,7 @@ fi
 
 miri() {
     MIRIFLAGS=-Zmiri-disable-isolation PROPTEST_CASES=8 \
-        test_env cargo +nightly miri test --lib -- --skip opencode --skip agy --skip app:: --skip download::
+        test_env cargo +nightly miri test --lib -- --skip opencode --skip agy --skip cursor --skip app:: --skip download::
 }
 
 fuzz_target() {

@@ -22,6 +22,7 @@ const ALLOWED_DEPS: &[(&str, &[&str])] = &[
     ("agy", &["files", "model"]),
     ("codex", &["files", "model"]),
     ("pi", &["files", "model"]),
+    ("cursor", &["files", "model"]),
     // Layer 2b: snapshot-backed books.
     ("prices", &["model", "snapshots"]),
     ("multipliers", &["model", "snapshots"]),
@@ -41,6 +42,7 @@ const ALLOWED_DEPS: &[(&str, &[&str])] = &[
             "agy",
             "cli",
             "codex",
+            "cursor",
             "download",
             "droid",
             "model",
@@ -245,7 +247,7 @@ fn external_effects_and_adapter_crates_stay_in_designated_modules() {
     let modules = src_modules();
     let crate_rules: &[(&str, &[&str])] = &[
         ("ureq", &["download"]),
-        ("rusqlite", &["opencode", "agy"]),
+        ("rusqlite", &["opencode", "agy", "cursor"]),
         ("comfy_table", &["report"]),
         ("unicode_width", &["report"]),
         ("console", &["report", "main"]),
@@ -409,6 +411,7 @@ fn public_domain_and_error_types_satisfy_thread_safety_and_error_traits() {
     assert_send_sync_static::<droid_usage::snapshots::Refresh>();
     assert_send_sync_static::<droid_usage::files::Found>();
     assert_send_sync_static::<droid_usage::files::LineError>();
+    assert_send_sync_static::<droid_usage::cursor::StoreMeta>();
 
     assert_std_error::<droid_usage::cli::ArgError>();
     assert_std_error::<droid_usage::cli::UnknownArgument>();

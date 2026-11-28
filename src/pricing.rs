@@ -13,6 +13,10 @@ pub fn price_sessions(sessions: &mut [Session], prices: &PriceBook, multipliers:
         let Some(model) = session.model.as_deref() else {
             continue;
         };
+        // Cursor Agent CLI does not record local token counts, so leave cost_usd as None (`-`).
+        if session.source == Source::Cursor {
+            continue;
+        }
         if session.source == Source::Droid {
             let (Some(key), Some(multiplier)) = (
                 multipliers::list_key(model),
@@ -248,6 +252,29 @@ mod tests {
         assert_eq!(
             sessions[1].cost_usd, None,
             "an overflowed list-price cost stays None instead of inf"
+        );
+    }
+
+    #[test]
+    fn cursor_sessions_stay_unpriced_even_when_model_is_in_price_book() {
+        let prices = list_book(at(10, 1, 0), &[("gpt-5.6-sol", 2e-6)]);
+        let multipliers = MultiplierBook::default();
+        let mut cursor_session = Session {
+            source: Source::Cursor,
+            started: at(10, 2, 0),
+            project: None,
+            model: Some("gpt-5.6-sol".to_owned()),
+            tokens: Tokens::default(),
+            cost_usd: None,
+        };
+        price_sessions(
+            std::slice::from_mut(&mut cursor_session),
+            &prices,
+            &multipliers,
+        );
+        assert_eq!(
+            cursor_session.cost_usd, None,
+            "Cursor sessions have no local token counts and must stay unpriced"
         );
     }
 }
