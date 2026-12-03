@@ -1,4 +1,5 @@
 claude-fable-5	claude-fable-5
+claude-fable-5.2	claude-fable-5-2
 claude-opus-5-5	claude-opus-5-5
 claude-opus-5	claude-opus-5
 claude-opus-4-8	claude-opus-4-8
@@ -12,6 +13,9 @@ claude-sonnet-4-5-20250929	claude-sonnet-4-5-20250929
 claude-haiku-5-5	claude-haiku-5-5
 claude-haiku-4-5-20251001	claude-haiku-4-5-20251001
 gpt-6.1-sol	gpt-6.1-sol
+gpt-6.1-terra	gpt-6.1-terra
+gpt-6.2-astra	gpt-6.2-astra
+gpt-6.2-sol	gpt-6.2-sol
 gpt-6-astra	gpt-6-astra
 gpt-6-sol	gpt-6-sol
 gpt-6-luna	gpt-6-luna
@@ -30,6 +34,10 @@ gemini-3.7-flash	gemini/gemini-3.7-flash
 gemini-3.6-flash	gemini/gemini-3.6-flash
 gemini-3.5-flash	gemini/gemini-3.5-flash
 gemini-3-flash-preview	gemini/gemini-3-flash-preview
+gemini-4-argon	gemini/gemini-4-argon
+gemini-4-carbon	gemini/gemini-4-carbon
+gemini-4-hydrogen	gemini/gemini-4-hydrogen
+gemini-4-neon	gemini/gemini-4-neon
 grok-4.7	xai/grok-4.7
 grok-4.6	xai/grok-4.6
 grok-4.5	xai/grok-4.5
@@ -40,5 +48,6 @@ glm-5.3	zai/glm-5.3
 glm-5.2	zai/glm-5.2
 glm-5.1	zai/glm-5.1
 kimi-k3	moonshot/kimi-k3
+kimi-k3.1-pro	moonshot/kimi-k3.1-pro
 kimi-k2.5	moonshot/kimi-k2.5
 deepseek-v4-pro	deepseek/deepseek-v4-pro

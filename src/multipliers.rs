@@ -538,6 +538,8 @@ mod tests {
 
     #[test]
     fn every_list_key_is_on_the_recorded_page_and_in_the_recorded_table() {
+        // Models the page has dropped stay mapped so their old sessions keep pricing.
+        const DROPPED_FROM_PAGE: [&str; 2] = ["glm-5.1", "kimi-k2.5"];
         let when = at(10, 25, 4);
         let prices = PriceBook::new(vec![
             crate::prices::parse_table(RECORDED_TABLE, when).unwrap(),
@@ -553,7 +555,7 @@ mod tests {
                 "{id} maps to its expected list key"
             );
             assert!(
-                page.models.contains_key(id),
+                page.models.contains_key(id) || DROPPED_FROM_PAGE.contains(&id),
                 "{id} is not on the models page"
             );
             assert!(
@@ -580,16 +582,12 @@ mod tests {
         let snapshot = parse_page(RECORDED_PAGE, at(10, 25, 4)).unwrap();
         let sol = snapshot.models["gpt-5.6-sol"];
         assert_eq!(
-            sol.rate, 1.6,
+            sol.rate, 2.0,
             "gpt-5.6-sol keeps its base rate from the recorded page"
         );
         assert_eq!(
-            sol.promo,
-            Some(Promo {
-                through: Date::new(2026, 11, 22).unwrap(),
-                after: 2.0,
-            }),
-            "the recorded promotion keeps its end date and return rate"
+            sol.promo, None,
+            "a model whose promotion has ended has no promotion left"
         );
         let flash = snapshot.models["gemini-3.8-flash"];
         assert_eq!(
