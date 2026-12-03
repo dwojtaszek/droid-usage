@@ -216,9 +216,9 @@ mod tests {
         };
         price_sessions(std::slice::from_mut(&mut s), &prices, &multipliers);
 
-        // List price: 1000 × $4e-6 + 500 × $2e-5 + 2000 × $4e-7 = $0.0148. Droid bills 1.6× that.
+        // List price: 1000 × $4e-6 + 500 × $2e-5 + 2000 × $4e-7 = $0.0148. Droid bills 2× that.
         let cost = s.cost_usd.unwrap();
-        assert!((cost - 0.02368).abs() < 1e-12, "cost was {cost}");
+        assert!((cost - 0.0296).abs() < 1e-12, "cost was {cost}");
     }
 
     #[test]
