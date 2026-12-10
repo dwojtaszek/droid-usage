@@ -108,6 +108,8 @@ def main():
         sys.exit(f"no program at {binary}; run cargo build --release first")
     if not os.path.isdir(fixture):
         sys.exit(f"no fixture folder at {fixture}")
+    if os.path.realpath(fixture) == os.path.realpath(os.path.expanduser("~")):
+        sys.exit(f"refusing to copy real home directory as fixture: {fixture}")
 
     font = ImageFont.truetype(args.font, FONT_SIZE)
     bold = ImageFont.truetype(args.font_bold, FONT_SIZE)

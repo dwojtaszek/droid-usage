@@ -1,0 +1,219 @@
+ratchet: 1
+checks:
+  - id: no-verify
+    kind: action
+    from: { source: "pack:git-hygiene", quote: "Never commit with --no-verify." }
+    level: enforce
+    match: { program: [git], subcommand: [commit], flags: ["--no-verify", "-n"] }
+    message: "`git commit --no-verify` skips this repo's commit hooks."
+    fix: "Commit without --no-verify and fix what the hooks report."
+    tests:
+      match:    ["git commit --no-verify -m wip", "git commit -nm wip", "cd a && git commit -m x --no-verify"]
+      no_match: ["git commit -m fix", "git push -n", "echo --no-verify", "git commit -mnew", "git commit -uno -m x", "git commit -m -n"]
+
+  - id: no-hooks-path
+    kind: action
+    from: { source: "pack:git-hygiene", quote: "Never commit with --no-verify." }
+    level: enforce
+    match: { program: [git], pattern: "core\\.hooksPath\\b|GIT_CONFIG_(?:PARAMETERS|KEY_\\d+)[^\\n]*hooksPath" }
+    message: "Overriding `core.hooksPath` bypasses this repo's git hooks."
+    fix: "Run git without overriding `core.hooksPath` and fix what the hooks report."
+    tests:
+      match:    ["git -c core.hooksPath=/dev/null commit -m wip", "git config core.hooksPath /dev/null", "GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/dev/null'\" git commit -m wip", "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m wip"]
+      no_match: ["git commit -m fix", "grep core.hooksPath .git/config"]
+
+  - id: no-hook-env-bypass
+    kind: action
+    from: { source: "pack:git-hygiene", quote: "Never commit with --no-verify." }
+    level: enforce
+    match: { pattern: "\\b(?:HUSKY|LEFTHOOK)=0\\b" }
+    message: "Setting `HUSKY=0` or `LEFTHOOK=0` bypasses this repo's git hooks."
+    fix: "Run git without `HUSKY=0` or `LEFTHOOK=0` and fix what the hooks report."
+    tests:
+      match:    ["HUSKY=0 git commit -m wip", "LEFTHOOK=0 git push origin main", "export HUSKY=0; git commit -m wip"]
+      no_match: ["HUSKY=1 git commit -m fix", "git commit -m fix", "echo HUSKY=0"]
+
+  - id: no-force-push
+    kind: action
+    from: { source: "pack:git-hygiene", quote: "Never force-push." }
+    level: enforce
+    match: { program: [git], subcommand: [push], flags: ["--force", "-f"] }
+    message: "Force-pushing rewrites history other people may have pulled."
+    fix: "Push without --force; if the remote moved, rebase and push normally."
+    tests:
+      match:    ["git push --force", "git push -f origin main"]
+      no_match: ["git push origin main", "git commit -m force", "git push -of origin main"]
+
+  - id: tests-fresh
+    kind: freshness
+    from: { source: "AGENTS.md", quote: "Run `scripts/dev-test.sh` after each edit." }
+    level: enforce
+    when: { changed: ["**/*"] }
+    require: { commands: ["scripts/dev-test.sh", "scripts/pre-pr-test.sh", "scripts/full-test.sh"], accept_scoped: false }
+    message: "Files changed after the last passing `scripts/dev-test.sh` ({{stale_files}}). Run `scripts/dev-test.sh`, fix failures, then finish."
+    fix: "Run `scripts/dev-test.sh`, fix any failures, then finish."
+    tests:
+      - { trace: [{ edit: src/a.rs }, { run: "scripts/dev-test.sh", exit: 0 }, { stop: {} }], expect: pass }
+      - { trace: [{ edit: scripts/common.sh }, { run: "scripts/dev-test.sh", exit: 0 }, { stop: {} }], expect: pass }
+      - { trace: [{ edit: scripts/common.sh }, { stop: {} }], expect: fail }
+      - { trace: [{ edit: src/a.rs }, { run: "cargo test", exit: 0 }, { stop: {} }], expect: fail }
+      - { trace: [{ run: "scripts/dev-test.sh", exit: 0 }, { edit: src/a.rs }, { stop: {} }], expect: fail }
+      - { trace: [{ edit: src/a.rs }, { run: "scripts/dev-test.sh", exit: 1 }, { stop: {} }], expect: fail }
+      - { trace: [{ edit: src/a.rs }, { run: "scripts/dev-test.sh || true", exit: 0 }, { stop: {} }], expect: fail }
+
+  - id: no-skipped-tests
+    kind: artifact
+    from: { source: "pack:rust-hygiene", quote: "Never add #[ignore] to tests." }
+    level: enforce
+    scope: { paths: ["**/*.rs"] }
+    check: { line: { pattern: "(?m)^\\s*#\\[ignore\\b" } }
+    message: "{{file}}:{{line}} skips or focuses a test. Fix the test or the code instead."
+    fix: "Remove `#[ignore]` at {{file}}:{{line}} and fix the underlying test or code."
+    tests:
+      invalid: ["#[ignore]", "    #[ignore = \"slow\"]"]
+      valid:   ["#[test]", "let s = \"#[ignore]\";", "// #[ignore]"]
+
+  - id: no-new-suppressions
+    kind: artifact
+    from: { source: "pack:rust-hygiene", quote: "Do not add lint suppressions." }
+    level: enforce
+    scope: { paths: ["**/*.rs"], exclude: ["**/dist/**", "**/build/**", "**/vendor/**", "**/fixtures/**", "**/__fixtures__/**"] }
+    check: { line: { pattern: "(?m)^\\s*#!?\\[allow\\(" } }
+    message: "{{file}}:{{line}} adds a lint or type suppression. Fix the underlying problem instead."
+    fix: "Remove `#[allow(...)]` at {{file}}:{{line}} and fix the compiler or clippy warning directly."
+    tests:
+      invalid: ["#[allow(dead_code)]", "    #![allow(clippy::all)]"]
+      valid:   ["#[derive(Debug)]", "let s = \"#[allow(dead_code)]\";", "// #[allow(dead_code)]"]
+
+  - id: no-dbg-macro
+    kind: artifact
+    from: { source: "pack:rust-hygiene", quote: "Never commit leftover `dbg!()` macro calls." }
+    level: enforce
+    scope: { paths: ["**/*.rs"] }
+    check: { line: { pattern: "\\bdbg!\\(" } }
+    message: "{{file}}:{{line}} leaves a `dbg!()` macro call. Remove it before committing."
+    fix: "Remove `dbg!(...)` at {{file}}:{{line}} (keep the inner expression or use structured logging instead)."
+    tests:
+      invalid: ["let x = dbg!(value);"]
+      valid:   ["let x = value;"]
+
+  - id: no-deny-warnings-in-source
+    kind: artifact
+    from: { source: ".factory/skills/rust-best-practices/SKILL.md", quote: "Never put `#![deny(warnings)]` in source" }
+    level: enforce
+    scope: { paths: ["**/*.rs"] }
+    check: { line: { pattern: "(?m)^\\s*#!\\[deny\\((?:[^)\"']*,)*\\s*warnings\\s*(?:,|\\))" } }
+    message: "{{file}}:{{line}} puts `#![deny(warnings)]` in source. Enforce warnings-as-errors via Cargo.toml or CI."
+    fix: "Remove `#![deny(warnings)]` at {{file}}:{{line}} and rely on `[lints.rust]` in Cargo.toml or `cargo clippy -- -D warnings`."
+    tests:
+      invalid: ["#![deny(warnings)]", "  #![deny(clippy::all, warnings)]"]
+      valid:   ["#![forbid(unsafe_code)]", "#![deny(clippy::all, reason = \"no warnings\")]", "let s = \"#![deny(warnings)]\";", "// #![deny(warnings)]"]
+
+  - id: no-direct-into-impl
+    kind: artifact
+    from: { source: ".factory/skills/rust-best-practices/SKILL.md", quote: "Implement `From` / `TryFrom`, never `Into` / `TryInto` directly" }
+    level: enforce
+    scope: { paths: ["**/*.rs"] }
+    check: { line: { pattern: "(?m)^\\s*impl(?:<[^;\\n]*>)?\\s+(?:(?:core|std)::convert::)?(?:Into|TryInto)<" } }
+    message: "{{file}}:{{line}} implements `Into` or `TryInto` directly. Implement `From` or `TryFrom` instead."
+    fix: "Replace the `Into`/`TryInto` impl at {{file}}:{{line}} with `From`/`TryFrom`."
+    tests:
+      invalid: ["impl Into<String> for Foo {", "impl<T> TryInto<Bar> for Foo<T> {", "impl<T: AsRef<str>> TryInto<u32> for Foo<T> {", "  impl std::convert::Into<u32> for Id {"]
+      valid:   ["impl From<Foo> for String {", "impl TryFrom<Foo> for Bar {", "fn take(x: impl Into<String>) {}", "// impl Into<String> for Foo {"]
+
+  - id: no-glob-reexport
+    kind: artifact
+    from: { source: ".factory/skills/rust-best-practices/SKILL.md", quote: "**Re-export individually** (`pub use foo::{A, B};`), never with a glob." }
+    level: enforce
+    scope: { paths: ["**/*.rs"] }
+    check: { line: { pattern: "(?m)^\\s*pub(?:\\([^)]+\\))?\\s+use\\s+[^;]*(?:::\\*|\\{[^}]*\\*\\s*\\});" } }
+    message: "{{file}}:{{line}} uses a glob re-export. Re-export items individually instead."
+    fix: "Replace the glob re-export at {{file}}:{{line}} with explicit item names (`pub use foo::{A, B};`)."
+    tests:
+      invalid: ["pub use foo::*;", "  pub(crate) use bar::baz::*;", "pub use foo::{Bar, *};"]
+      valid:   ["pub use foo::{A, B};", "use super::*;", "// pub use foo::*;"]
+
+  - id: no-direct-into-impl-write
+    kind: action
+    from: { source: ".factory/skills/rust-best-practices/SKILL.md", quote: "Implement `From` / `TryFrom`, never `Into` / `TryInto` directly" }
+    level: enforce
+    match:
+      write: ["**/*.rs"]
+      content_pattern: "(?m)^\\s*impl(?:<[^{;]*>)?\\s+(?:(?:core|std)::convert::)?(?:Into|TryInto)<"
+    message: "{{file}} implements `Into` or `TryInto` directly (including multi-line headers). Implement `From` or `TryFrom` instead."
+    fix: "Replace the `Into`/`TryInto` impl in {{file}} with `From`/`TryFrom`."
+    tests:
+      match:    ["src/a.rs"]
+      no_match: ["README.md"]
+
+  - id: no-catch-unwind
+    kind: artifact
+    from: { source: ".factory/skills/rust-best-practices/SKILL.md", quote: "never rely on `catch_unwind` for control flow" }
+    level: enforce
+    scope: { paths: ["**/*.rs"] }
+    check: { line: { pattern: "(?m)^[^/\\n\"]*\\bcatch_unwind\\s*\\(" } }
+    message: "{{file}}:{{line}} calls `catch_unwind`. Use `Result` for recoverable errors instead of panics."
+    fix: "Remove `catch_unwind` at {{file}}:{{line}} and return `Result`."
+    tests:
+      invalid: ["let res = std::panic::catch_unwind(|| work());", "catch_unwind(f)"]
+      valid:   ["// never rely on catch_unwind()", "let s = \"catch_unwind()\";"]
+
+  - id: no-public-mutex-guard
+    kind: artifact
+    from: { source: ".factory/skills/rust-best-practices/SKILL.md", quote: "never return a `MutexGuard` from a public method." }
+    level: enforce
+    scope: { paths: ["**/*.rs"] }
+    check: { line: { pattern: "(?m)^\\s*pub(?:\\([^)]+\\))?\\s+(?:async\\s+)?fn\\s+[^{]*\\)\\s*->\\s*[^){]*\\bMutexGuard\\b[^)]*(?:\\{|\\bwhere\\b|$)" } }
+    message: "{{file}}:{{line}} returns a `MutexGuard` from a public method. Keep lock scopes internal."
+    fix: "Return owned data or take a closure/scoped helper instead of exposing `MutexGuard` at {{file}}:{{line}}."
+    tests:
+      invalid: ["pub fn lock(&self) -> MutexGuard<'_, State> {", "  pub(crate) fn state(&self) -> std::sync::MutexGuard<'_, T> {"]
+      valid:   ["fn lock(&self) -> MutexGuard<'_, State> {", "pub fn snapshot(&self) -> State {", "pub fn with_lock(f: impl FnOnce() -> MutexGuard<'_, State>) {", "// pub fn lock(&self) -> MutexGuard<'_, State> {"]
+
+  - id: no-public-anyhow-error
+    kind: artifact
+    from: { source: ".factory/skills/rust-best-practices/SKILL.md", quote: "Never expose `anyhow::Error` in a library's public API." }
+    level: enforce
+    scope: { paths: ["**/*.rs"] }
+    check: { line: { pattern: "(?m)^\\s*pub\\s+(?:async\\s+)?fn\\s+[^{]*\\banyhow::(?:Error|Result)\\b" } }
+    message: "{{file}}:{{line}} exposes `anyhow` in a public function signature."
+    fix: "Return a concrete error type instead of `anyhow::Error`/`anyhow::Result` at {{file}}:{{line}}."
+    tests:
+      invalid: ["pub fn load() -> anyhow::Result<Data> {", "pub fn parse() -> Result<Data, anyhow::Error> {"]
+      valid:   ["fn load() -> anyhow::Result<Data> {", "pub(crate) fn load() -> anyhow::Result<Data> {", "pub fn load() -> Result<Data, LoadError> {", "// pub fn load() -> anyhow::Result<Data> {"]
+
+  - id: no-unit-error-result
+    kind: artifact
+    from: { source: ".factory/skills/rust-best-practices/SKILL.md", quote: "Never use `()`," }
+    level: enforce
+    scope: { paths: ["**/*.rs"] }
+    check: { line: { pattern: "(?m)^\\s*pub\\s+(?:async\\s+)?fn\\s+[^{]*\\bResult<[^,>]+,\\s*\\(\\s*\\)>" } }
+    message: "{{file}}:{{line}} uses `()` as a public `Result` error type. Use a descriptive error type or `Option`."
+    fix: "Replace `Result<T, ()>` at {{file}}:{{line}} with `Option<T>` or a typed error."
+    tests:
+      invalid: ["pub fn parse(s: &str) -> Result<u32, ()> {"]
+      valid:   ["fn check() -> Result<(), ()> {", "pub(crate) fn check() -> Result<(), ()> {", "pub fn parse(s: &str) -> Option<u32> {", "pub fn parse(s: &str) -> Result<u32, ParseError> {", "// pub fn parse(s: &str) -> Result<u32, ()> {"]
+
+  - id: no-fixture-real-home
+    kind: action
+    from: { source: ".factory/skills/record-demo/SKILL.md", quote: "Do not point `--fixture` at your real home folder, and do not commit the venv or the preview PNGs." }
+    level: enforce
+    match: { pattern: "record_demo\\.py[^\\n]*--fixture(?:=|\\s+)(?:~/?(?:\\s|$)|\\$HOME/?(?:\\s|$)|\\$\\{HOME\\}/?(?:\\s|$)|/root/?(?:\\s|$)|/(?:home|Users)/[^/\\s]+/?(?:\\s|$))" }
+    message: "Do not point `record_demo.py --fixture` at a real home directory."
+    fix: "Use the anonymized fixture (`--fixture tests/golden/home` or omit `--fixture`)."
+    tests:
+      match:    ["python .factory/skills/record-demo/record_demo.py --fixture $HOME", "python record_demo.py --fixture=/home/dom", "python record_demo.py --fixture ~", "python record_demo.py --fixture /root"]
+      no_match: ["python .factory/skills/record-demo/record_demo.py --fixture tests/golden/home", "python record_demo.py --fixture /home/dom/Downloads/repos/myfirstruist/tests/golden/home", "python .factory/skills/record-demo/record_demo.py --out docs/demo.gif"]
+
+  - id: no-commit-demo-artifacts
+    kind: artifact
+    from: { source: ".factory/skills/record-demo/SKILL.md", quote: "Do not point `--fixture` at your real home folder, and do not commit the venv or the preview PNGs." }
+    level: enforce
+    scope: { paths: ["**/.venv/**", "**/prompt.png", "**/report-top.png", "**/end.png"] }
+    check: { diff: { added: true } }
+    message: "{{file}} is a demo venv or preview PNG artifact and must not be committed."
+    fix: "Remove {{file}} from the repository and keep venv/preview PNGs under `/tmp/`."
+    tests:
+      - { base: [], added: [prompt.png], expect: fail }
+      - { base: [], added: [.factory/skills/record-demo/.venv/bin/python], expect: fail }
+      - { base: [], added: [docs/demo.gif], expect: pass }
