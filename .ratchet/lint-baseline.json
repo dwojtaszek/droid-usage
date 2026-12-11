@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "entries": [
+    {"file":".factory/skills/record-demo/SKILL.md","code":"W102","message":"unchecked claim: \"`--font`, `--font-bold`: must draw box-drawing characters.\""},
+    {"file":".factory/skills/rust-best-practices/SKILL.md","code":"W102","message":"unchecked claim: \"**Drop guards for cleanup** that must run on early return or unwind.\""},
+    {"file":".factory/skills/rust-best-practices/SKILL.md","code":"W102","message":"unchecked claim: \"A service that must be shared\""},
+    {"file":".factory/skills/rust-best-practices/SKILL.md","code":"W102","message":"unchecked claim: \"Anything doing I/O, time, randomness, or network must be mockable:\""},
+    {"file":".factory/skills/rust-best-practices/SKILL.md","code":"W102","message":"unchecked claim: \"Derive `Copy` for small plain types and never for large ones.\""},
+    {"file":".factory/skills/rust-best-practices/SKILL.md","code":"W102","message":"unchecked claim: \"Every `unsafe fn` gets a `# Safety` doc section listing what the caller must\""},
+    {"file":".factory/skills/rust-best-practices/SKILL.md","code":"W102","message":"unchecked claim: \"Examples use `?` with the `fn main` hidden behind `# ` lines, never\""},
+    {"file":".factory/skills/rust-best-practices/SKILL.md","code":"W102","message":"unchecked claim: \"Feature names are bare: `std`, `serde`, `alloc`, never `use-std` or `no-std`.\""},
+    {"file":".factory/skills/rust-best-practices/SKILL.md","code":"W102","message":"unchecked claim: \"Iterator<Item = T>` (internal APIs) or a newtype (public APIs you must keep stable).\""},
+    {"file":".factory/skills/rust-best-practices/SKILL.md","code":"W102","message":"unchecked claim: \"`impl AsRef<Path>` / `impl AsRef<str>` / `impl AsRef<[u8]>` is fine on parameters (never\""},
+    {"file":".factory/skills/rust-best-practices/SKILL.md","code":"W102","message":"unchecked claim: \"bag-of-options structs with public fields should always have it.\""},
+    {"file":".factory/skills/rust-best-practices/SKILL.md","code":"W102","message":"unchecked claim: \"never acceptable.\""},
+    {"file":".factory/skills/rust-best-practices/SKILL.md","code":"W102","message":"unchecked claim: \"never let a macro change a type's kind or a function's signature.\""},
+    {"file":".factory/skills/rust-port/SKILL.md","code":"W102","message":"unchecked claim: \"Every ported test must pass.\""},
+    {"file":".factory/skills/rust-review/SKILL.md","code":"W102","message":"unchecked claim: \"**\"What's already good\" is required.**\""},
+    {"file":".factory/skills/rust-review/SKILL.md","code":"W102","message":"unchecked claim: \"**Must fix** means a bug, a soundness hole, a reachable panic, or an API mistake that\""},
+    {"file":".factory/skills/rust-review/SKILL.md","code":"W102","message":"unchecked claim: \"Must fix.\""}
+  ]
+}
