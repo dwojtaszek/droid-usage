@@ -37,6 +37,8 @@ The **Reasoning** column lists the values each model accepts for `reasoningEffor
 
 | Model | Model ID | Multiplier | Reasoning |
 | --- | --- | --- | --- |
+| GPT-6.3 Astra | `gpt-6.3-astra` | 3.2× | `low`, `medium` (default), `high`, `xhigh`, `max` |
+| GPT-6.3 Astra Fast | `gpt-6.3-astra-fast` | 6.4× | `low`, `medium` (default), `high`, `xhigh`, `max` |
 | GPT-6.2 Astra | `gpt-6.2-astra` | 3.2× | `low`, `medium` (default), `high`, `xhigh`, `max` |
 | GPT-6.2 Astra Fast | `gpt-6.2-astra-fast` | 6.4× | `low`, `medium` (default), `high`, `xhigh`, `max` |
 | GPT-6.2 Astra Ultra Fast | `gpt-6.2-astra-ultrafast` | 9.6× | `low`, `medium` (default), `high`, `xhigh`, `max` |
@@ -70,7 +72,7 @@ The **Reasoning** column lists the values each model accepts for `reasoningEffor
 
 | Model | Model ID | Multiplier | Reasoning |
 | --- | --- | --- | --- |
-| Gemini 4 Neon<sup>†</sup> | `gemini-4-neon` | 0.84× | `low`, `medium`, `high` (default), `xhigh` |
+| Gemini 4 Neon | `gemini-4-neon` | 1.2× | `low`, `medium`, `high` (default), `xhigh` |
 | Gemini 4 Hydrogen | `gemini-4-hydrogen` | 0.6× | `low`, `medium`, `high` (default), `xhigh` |
 | Gemini 4 Carbon | `gemini-4-carbon` | 1.6× | `low`, `medium` (default), `high` |
 | Gemini 4 Argon | `gemini-4-argon` | 1.6× | `low`, `medium` (default), `high` |
@@ -79,16 +81,14 @@ The **Reasoning** column lists the values each model accepts for `reasoningEffor
 | Gemini 3.7 Flash<sup>†</sup> | `gemini-3.7-flash` | 0.3× | `low`, `medium`, `high` (default) |
 | Gemini 3.6 Flash<sup>‡</sup> | `gemini-3.6-flash` | 0.6× | `low`, `medium`, `high` (default) |
 | Gemini 3.5 Flash | `gemini-3.5-flash` | 0.6× | `minimal`, `low`, `medium`, `high` (default) |
-| Gemini 3 Flash | `gemini-3-flash-preview` | 0.2× | `minimal`, `low`, `medium`, `high` (default) |
+| Gemini 3 Flash<sup>‡</sup> | `gemini-3-flash-preview` | 0.2× | `minimal`, `low`, `medium`, `high` (default) |
 
 <Note>
-<sup>†</sup> Promotional pricing. Gemini 4 Neon bills at 0.84× through December 7, 2026, then returns to 1.2×.
-
 <sup>†</sup> Promotional pricing. Gemini 3.8 Flash bills at 0.3× through January 1, 2027, then returns to 0.6×.
 
 <sup>†</sup> Promotional pricing. Gemini 3.7 Flash bills at 0.3× through January 1, 2027, then returns to 0.6×.
 
-<sup>‡</sup> Deprecated. Gemini 3.6 Flash remains available for now and will be removed in a future release.
+<sup>‡</sup> Deprecated. Gemini 3.6 Flash and Gemini 3 Flash remain available for now and will be removed in a future release.
 </Note>
 
 ## <span className="provider-heading"><img src="/docs-assets/images/model-icons/xai.svg" alt="xAI logo" className="provider-icon" />xAI</span>
@@ -103,9 +103,9 @@ The **Reasoning** column lists the values each model accepts for `reasoningEffor
 
 | Model | Model ID | Multiplier | Reasoning |
 | --- | --- | --- | --- |
-| Inkling | `inkling` | 0.4× | `off`, `minimal`, `low`, `medium`, `high` (default), `xhigh`, `max` |
+| Inkling<sup>‡</sup> | `inkling` | 0.4× | `off`, `minimal`, `low`, `medium`, `high` (default), `xhigh`, `max` |
 | Mistral Large 4 | `mistral-large-4` | 0.544× | `off`, `high` (default) |
-| Mistral Medium 3.5 | `mistral-medium-3.5` | 0.6× | `off`, `high` (default) |
+| Mistral Medium 3.5<sup>‡</sup> | `mistral-medium-3.5` | 0.6× | `off`, `high` (default) |
 | GLM-5.3-Flash | `glm-5.3-flash` | 0.06× | `low`, `high` (default), `max` |
 | GLM-5.3 | `glm-5.3` | 0.56× | `low`, `high`, `max` (default) |
 | GLM-5.2 | `glm-5.2` | 0.56× | `off`, `high` (default), `max` |
@@ -122,13 +122,13 @@ The **Reasoning** column lists the values each model accepts for `reasoningEffor
 | MiniMax M3.1 Flash | `minimax-m3.1-flash` | 0.06× | `low`, `medium`, `high`, `xhigh`, `max` (default) |
 | MiniMax M3 | `minimax-m3` | 0.12× | `high` (default) |
 | Muse Spark 1.3 | `muse-spark-1.3` | 0.5× | `low`, `medium`, `high` (default), `xhigh` |
-| Muse Spark 1.2 | `muse-spark-1.2` | 0.5× | `low`, `medium`, `high` (default), `xhigh` |
+| Muse Spark 1.2<sup>‡</sup> | `muse-spark-1.2` | 0.5× | `low`, `medium`, `high` (default), `xhigh` |
 | Beam 1.0 | `beam-1.0` | 0.52× | `low`, `medium`, `high` (default), `xhigh`, `max` |
 | Amazon Ergo 1.0 | `ergo-1.0` | 0.4× | `low`, `medium` (default), `high`, `xhigh`, `max` |
 | MiniMax M2.7<sup>‡</sup> | `minimax-m2.7` | 0.12× | `high` (default) |
 
 <Note>
-<sup>‡</sup> Deprecated. DeepSeek V4 Flash 0731, DeepSeek V4 Pro and MiniMax M2.7 remain available for now and will be removed in a future release.
+<sup>‡</sup> Deprecated. Inkling, Mistral Medium 3.5, DeepSeek V4 Flash 0731, DeepSeek V4 Pro, Muse Spark 1.2 and MiniMax M2.7 remain available for now and will be removed in a future release.
 </Note>
 
 ## Custom models

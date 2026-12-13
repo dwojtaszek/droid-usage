@@ -23,6 +23,8 @@ const ALLOWED_DEPS: &[(&str, &[&str])] = &[
     ("codex", &["files", "model"]),
     ("pi", &["files", "model"]),
     ("cursor", &["files", "model"]),
+    ("grok", &["files", "model"]),
+    ("claude", &["files", "model"]),
     // Layer 2b: snapshot-backed books.
     ("prices", &["model", "snapshots"]),
     ("multipliers", &["model", "snapshots"]),
@@ -40,11 +42,13 @@ const ALLOWED_DEPS: &[(&str, &[&str])] = &[
         "app",
         &[
             "agy",
+            "claude",
             "cli",
             "codex",
             "cursor",
             "download",
             "droid",
+            "grok",
             "model",
             "multipliers",
             "opencode",

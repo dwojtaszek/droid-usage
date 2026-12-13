@@ -13,8 +13,8 @@ pub fn price_sessions(sessions: &mut [Session], prices: &PriceBook, multipliers:
         let Some(model) = session.model.as_deref() else {
             continue;
         };
-        // Cursor Agent CLI does not record local token counts, so leave cost_usd as None (`-`).
-        if session.source == Source::Cursor {
+        // Cursor Agent CLI and Grok Build do not record local token counts, so leave cost_usd as None (`-`).
+        if matches!(session.source, Source::Cursor | Source::Grok) {
             continue;
         }
         if session.source == Source::Droid {
@@ -275,6 +275,29 @@ mod tests {
         assert_eq!(
             cursor_session.cost_usd, None,
             "Cursor sessions have no local token counts and must stay unpriced"
+        );
+    }
+
+    #[test]
+    fn grok_sessions_stay_unpriced_even_when_model_is_in_price_book() {
+        let prices = list_book(at(10, 1, 0), &[("xai/grok-4.6", 2e-6)]);
+        let multipliers = MultiplierBook::default();
+        let mut grok_session = Session {
+            source: Source::Grok,
+            started: at(10, 2, 0),
+            project: None,
+            model: Some("grok-4.6".to_owned()),
+            tokens: Tokens::default(),
+            cost_usd: None,
+        };
+        price_sessions(
+            std::slice::from_mut(&mut grok_session),
+            &prices,
+            &multipliers,
+        );
+        assert_eq!(
+            grok_session.cost_usd, None,
+            "Grok sessions have no local token counts and must stay unpriced"
         );
     }
 }
