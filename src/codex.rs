@@ -1,13 +1,14 @@
 //! Reader for Codex CLI rollout logs under `~/.codex`.
 
-use std::fs::File;
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufRead};
 use std::ops::ControlFlow;
 use std::path::Path;
 
 use serde_json::Value;
 
-use crate::files::{LineError, files_with_suffix, for_each_json_line};
+use crate::files::{
+    LineError, files_with_suffix, for_each_matching_json_line, map_ordered_parallel, open_buffered,
+};
 use crate::model::{Read, Session, Source, Tokens, parse_timestamp};
 
 /// Reads active and archived Codex sessions under the given Codex home directory.
@@ -25,11 +26,11 @@ pub fn read_sessions(root: &Path) -> io::Result<Read> {
             Err(error) => return Err(error),
         };
         read.skipped += found.unreadable;
-        for path in found.files {
-            match File::open(path)
-                .ok()
-                .and_then(|file| parse_transcript(BufReader::new(file)))
-            {
+        let parsed = map_ordered_parallel(&found.files, |path| {
+            open_buffered(path).ok().and_then(parse_transcript)
+        });
+        for item in parsed {
+            match item {
                 Some(session) => read.sessions.push(session),
                 None => read.skipped += 1,
             }
@@ -44,33 +45,43 @@ pub fn read_sessions(root: &Path) -> io::Result<Read> {
 pub fn parse_transcript(reader: impl BufRead) -> Option<Session> {
     let (mut started, mut project, mut model) = (None, None, None);
     let mut tokens = Tokens::default();
-    let completed = for_each_json_line(reader, LineError::Abort, |value| {
-        let payload = &value["payload"];
-        match value["type"].as_str() {
-            Some("session_meta") if started.is_none() => {
-                started = payload["timestamp"].as_str().and_then(parse_timestamp);
-                project = payload["cwd"].as_str().map(str::to_owned);
-            }
-            Some("turn_context") => {
-                // shortcut: model switches use the latest context, split usage by model if needed.
-                if let Some(name) = payload["model"].as_str() {
-                    model = Some(name.to_owned());
+    let completed = for_each_matching_json_line(
+        reader,
+        LineError::Abort,
+        &[
+            "session_meta",
+            "turn_context",
+            "token_count",
+            "token_usage_record",
+        ],
+        |value| {
+            let payload = &value["payload"];
+            match value["type"].as_str() {
+                Some("session_meta") if started.is_none() => {
+                    started = payload["timestamp"].as_str().and_then(parse_timestamp);
+                    project = payload["cwd"].as_str().map(str::to_owned);
                 }
-            }
-            Some("event_msg") if payload["type"] == "token_count" => {
-                if let Some(usage) = parse_usage(&payload["info"]["total_token_usage"]) {
-                    tokens = usage;
+                Some("turn_context") => {
+                    // shortcut: model switches use the latest context, split usage by model if needed.
+                    if let Some(name) = payload["model"].as_str() {
+                        model = Some(name.to_owned());
+                    }
                 }
-            }
-            Some("token_usage_record") => {
-                if let Some(usage) = parse_usage(&payload["thread_token_usage"]) {
-                    tokens = usage;
+                Some("event_msg") if payload["type"] == "token_count" => {
+                    if let Some(usage) = parse_usage(&payload["info"]["total_token_usage"]) {
+                        tokens = usage;
+                    }
                 }
+                Some("token_usage_record") => {
+                    if let Some(usage) = parse_usage(&payload["thread_token_usage"]) {
+                        tokens = usage;
+                    }
+                }
+                _ => {}
             }
-            _ => {}
-        }
-        ControlFlow::Continue(())
-    });
+            ControlFlow::Continue(())
+        },
+    );
     completed.then_some(Session {
         source: Source::Codex,
         started: started?,
@@ -296,6 +307,36 @@ mod tests {
         let read = read.unwrap();
         assert_eq!(read.sessions.len(), 1, "the readable session is kept");
         assert_eq!(read.skipped, 2, "both unreadable entries are counted");
+    }
+
+    #[test]
+    fn non_token_count_event_msg_is_ignored_even_with_usage_payload() {
+        let text = format!(
+            "{HEADER}{}\n{}",
+            event(30, 8, 9),
+            r#"{"type":"event_msg","payload":{"type":"other_event","note":"token_count","info":{"total_token_usage":{"input_tokens":999,"output_tokens":999}}}}"#
+        );
+        let session = parse_transcript(Cursor::new(text)).unwrap();
+        assert_eq!(session.tokens.input, 22);
+        assert_eq!(session.tokens.output, 9);
+    }
+
+    #[test]
+    fn unicode_escaped_records_pass_prefilter() {
+        let text = concat!(
+            r#"{"type":"\u0073ession_meta","payload":{"timestamp":"2026-10-05T15:04:35Z","cwd":"/work/esc"}}"#,
+            "\n",
+            r#"{"type":"\u0074urn_context","payload":{"model":"gpt-5.6-codex"}}"#,
+            "\n",
+            r#"{"type":"event_msg","payload":{"type":"\u0074oken_count","info":{"total_token_usage":{"input_tokens":12,"output_tokens":3,"cached_input_tokens":2}}}}"#,
+            "\n",
+        );
+        let session = parse_transcript(Cursor::new(text)).unwrap();
+        assert_eq!(session.project.as_deref(), Some("/work/esc"));
+        assert_eq!(session.model.as_deref(), Some("gpt-5.6-codex"));
+        assert_eq!(session.tokens.input, 10);
+        assert_eq!(session.tokens.output, 3);
+        assert_eq!(session.tokens.cache_read, 2);
     }
 
     proptest! {

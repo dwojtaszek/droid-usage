@@ -314,6 +314,10 @@ fn lint_suppressions_and_determinism_guards_are_not_bypassed() {
                 .any(|line| line.contains("pub use ") && line.contains("::*")),
             "src/{name}.rs must not use glob pub re-exports"
         );
+        assert!(
+            !prod.contains("thread::spawn"),
+            "src/{name}.rs must use std::thread::scope instead of unscoped thread::spawn"
+        );
     }
 }
 

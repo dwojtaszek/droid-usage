@@ -190,8 +190,11 @@ impl IndexedSnapshot {
     fn new(snapshot: Snapshot) -> Self {
         let mut bare_rates = BTreeMap::new();
         for (key, rate) in &snapshot.rates {
-            if let Some((_, name)) = key.split_once('/') {
-                let _ = bare_rates.entry(name.to_owned()).or_insert(*rate);
+            if let Some((_, name)) = key.split_once('/')
+                && !snapshot.rates.contains_key(name)
+                && !bare_rates.contains_key(name)
+            {
+                let _ = bare_rates.insert(name.to_owned(), *rate);
             }
         }
         Self {

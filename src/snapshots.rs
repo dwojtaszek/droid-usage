@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use jiff::SignedDuration;
 use jiff::Timestamp;
@@ -39,9 +39,9 @@ pub enum Refresh {
 /// # Errors
 ///
 /// Returns an error when `dir` exists but cannot be read.
-pub(crate) fn read_book<S, B>(
+pub(crate) fn read_book<S: Send, B>(
     dir: &Path,
-    parse: impl Fn(&Value) -> Option<S>,
+    parse: impl Fn(&Value) -> Option<S> + Sync,
     build: impl FnOnce(Vec<S>) -> B,
 ) -> io::Result<Loaded<B>> {
     let (snapshots, skipped) = read_snapshots(dir, parse)?;
@@ -56,32 +56,79 @@ pub(crate) fn read_book<S, B>(
 /// # Errors
 ///
 /// Returns an error when `dir` exists but cannot be read.
-pub(crate) fn read_snapshots<T>(
+fn read_chunks_parallel<T: Send>(
+    paths: &[PathBuf],
+    workers: usize,
+    read_one: &(impl Fn(&Path) -> Result<T, String> + Sync),
+) -> Vec<Result<T, String>> {
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    let chunk_size = paths.len().div_ceil(workers.max(1));
+    let mut chunks = paths.chunks(chunk_size);
+    let first = chunks.next().unwrap_or(&[]);
+    let mut collected = Vec::with_capacity(paths.len());
+    std::thread::scope(|scope| {
+        let mut entries_out = Vec::new();
+        for chunk in chunks {
+            let handle = std::thread::Builder::new()
+                .spawn_scoped(scope, move || {
+                    chunk.iter().map(|path| read_one(path)).collect::<Vec<_>>()
+                })
+                .ok();
+            entries_out.push((chunk, handle));
+        }
+        collected.extend(first.iter().map(|path| read_one(path)));
+        for (chunk, handle) in entries_out {
+            match handle {
+                Some(handle) => match handle.join() {
+                    Ok(chunk_out) => collected.extend(chunk_out),
+                    Err(payload) => std::panic::resume_unwind(payload),
+                },
+                None => collected.extend(chunk.iter().map(|path| read_one(path))),
+            }
+        }
+    });
+    collected
+}
+
+pub(crate) fn read_snapshots<T: Send>(
     dir: &Path,
-    parse: impl Fn(&Value) -> Option<T>,
+    parse: impl Fn(&Value) -> Option<T> + Sync,
 ) -> io::Result<(Vec<T>, Vec<String>)> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), Vec::new())),
         Err(err) => return Err(err),
     };
-    let mut snapshots = Vec::new();
-    let mut skipped = Vec::new();
+    let mut paths = Vec::new();
     for entry in entries {
         let path = entry?.path();
-        if path.extension().is_none_or(|ext| ext != "json") {
-            continue;
+        if path.extension().is_some_and(|ext| ext == "json") {
+            paths.push(path);
         }
-        let parsed = fs::read_to_string(&path)
+    }
+    paths.sort();
+    let read_one = |path: &Path| {
+        let parsed = fs::read_to_string(path)
             .ok()
             .and_then(|text| serde_json::from_str::<Value>(&text).ok())
             .and_then(|value| parse(&value));
-        match parsed {
-            Some(snapshot) => snapshots.push(snapshot),
-            None => skipped.push(
-                path.file_name()
-                    .map_or_else(String::new, |name| name.to_string_lossy().into_owned()),
-            ),
+        parsed.ok_or_else(|| {
+            path.file_name()
+                .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
+        })
+    };
+    let workers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(paths.len());
+    let results = read_chunks_parallel(&paths, workers, &read_one);
+    let mut snapshots = Vec::new();
+    let mut skipped = Vec::new();
+    for result in results {
+        match result {
+            Ok(snapshot) => snapshots.push(snapshot),
+            Err(name) => skipped.push(name),
         }
     }
     skipped.sort();
@@ -93,10 +140,10 @@ pub(crate) fn read_snapshots<T>(
 /// # Errors
 ///
 /// Returns an error when `dir` cannot be read or written.
-pub(crate) fn save_if_changed<S>(
+pub(crate) fn save_if_changed<S: Send>(
     dir: &Path,
     fetched: Timestamp,
-    parse: impl Fn(&Value) -> Option<S>,
+    parse: impl Fn(&Value) -> Option<S> + Sync,
     sort_key: impl Fn(&S) -> Timestamp,
     matches_newest: impl FnOnce(&S) -> bool,
     to_json: impl FnOnce() -> Value,
@@ -118,10 +165,9 @@ pub(crate) fn snapshot_in_effect<S>(
     at: Timestamp,
     fetched: impl Fn(&S) -> Timestamp,
 ) -> Option<&S> {
-    snapshots
-        .iter()
-        .rev()
-        .find(|&snapshot| fetched(snapshot) <= at)
+    let idx = snapshots.partition_point(|snapshot| fetched(snapshot) <= at);
+    idx.checked_sub(1)
+        .and_then(|last| snapshots.get(last))
         .or_else(|| snapshots.first())
 }
 
@@ -217,6 +263,18 @@ mod tests {
         assert_eq!(snapshot_in_effect(&items, at(10), |&t| t), Some(&at(10)));
         assert_eq!(snapshot_in_effect(&items, at(15), |&t| t), Some(&at(10)));
         assert_eq!(snapshot_in_effect::<Timestamp>(&[], at(10), |&t| t), None);
+    }
+
+    #[test]
+    fn equal_timestamps_tie_break_deterministically_by_filename() {
+        let dir = ScratchDir::new("snapshots-tie-break");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.json"), r#"{"id":"a"}"#).unwrap();
+        fs::write(dir.join("b.json"), r#"{"id":"b"}"#).unwrap();
+        let (loaded, skipped) =
+            read_snapshots(&dir, |v| v["id"].as_str().map(str::to_owned)).unwrap();
+        assert_eq!(skipped, Vec::<String>::new());
+        assert_eq!(loaded, vec!["a".to_owned(), "b".to_owned()]);
     }
 
     #[test]

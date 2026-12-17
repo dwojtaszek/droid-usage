@@ -11,7 +11,8 @@ pub struct Downloads {
     pub page: String,
 }
 
-/// Fetches the price table at `table_url`, then the models page at `page_url`. Each request may take at most `timeout`.
+/// Fetches the price table at `table_url` and the models page at `page_url` concurrently.
+/// Both requests complete (each bounded by `timeout`) before returning.
 ///
 /// # Errors
 ///
@@ -25,9 +26,24 @@ pub fn fetch_both(
         .timeout_global(Some(timeout))
         .build();
     let agent = ureq::Agent::new_with_config(config);
-    let table = fetch(&agent, table_url)?;
-    let page = fetch(&agent, page_url)?;
-    Ok(Downloads { table, page })
+    let (table, page) = std::thread::scope(|scope| {
+        let table_handle = std::thread::Builder::new()
+            .spawn_scoped(scope, || fetch(&agent, table_url))
+            .ok();
+        let page = fetch(&agent, page_url);
+        let table = table_handle.map_or_else(
+            || fetch(&agent, table_url),
+            |handle| match handle.join() {
+                Ok(result) => result,
+                Err(payload) => std::panic::resume_unwind(payload),
+            },
+        );
+        (table, page)
+    });
+    Ok(Downloads {
+        table: table?,
+        page: page?,
+    })
 }
 
 fn fetch(agent: &ureq::Agent, url: &str) -> Result<String, ureq::Error> {

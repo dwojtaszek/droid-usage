@@ -2,6 +2,7 @@
 //!
 //! Each session is a JSONL transcript at `<root>/<encoded-cwd>/<session-id>.jsonl`.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader};
 use std::ops::ControlFlow;
@@ -10,7 +11,7 @@ use std::path::Path;
 use jiff::Timestamp;
 use serde_json::Value;
 
-use crate::files::{LineError, files_at_depth, for_each_json_line};
+use crate::files::{LineError, files_at_depth, for_each_matching_json_line, map_ordered_parallel};
 use crate::model::{Read, Session, Source, Tokens, parse_timestamp};
 
 /// Reads every Claude Code session under `root` (`~/.claude/projects`).
@@ -29,11 +30,13 @@ pub fn read_sessions(root: &Path) -> io::Result<Read> {
         skipped: found.unreadable,
         ..Read::default()
     };
-    for path in found.files {
-        match File::open(path)
+    let parsed = map_ordered_parallel(&found.files, |path| {
+        File::open(path)
             .ok()
             .and_then(|file| parse_transcript(BufReader::new(file)))
-        {
+    });
+    for item in parsed {
+        match item {
             Some(session) => read.sessions.push(session),
             None => read.skipped += 1,
         }
@@ -42,52 +45,53 @@ pub fn read_sessions(root: &Path) -> io::Result<Read> {
 }
 
 /// Reads metadata, summed assistant usage, and recorded cost from a Claude Code transcript.
+///
+/// Streamed assistant entries sharing a `message.id` are deduplicated, keeping the latest usage per message.
 /// Invalid JSON lines are skipped; an I/O error or missing session timestamp rejects the file.
 #[must_use]
 pub fn parse_transcript(reader: impl BufRead) -> Option<Session> {
     let (mut started, mut project, mut model, mut cost_usd) = (None, None, None, None);
     let mut tokens = Tokens::default();
-    let completed = for_each_json_line(reader, LineError::Abort, |value| {
-        if started.is_none() {
-            started = value["timestamp"]
-                .as_str()
-                .and_then(parse_timestamp)
-                .or_else(|| {
-                    value["startTime"]
-                        .as_i64()
-                        .and_then(|millis| Timestamp::from_millisecond(millis).ok())
-                });
-        }
-        if project.is_none() {
-            project = value["cwd"]
-                .as_str()
-                .filter(|cwd| !cwd.is_empty())
-                .map(str::to_owned);
-        }
-        match value["type"].as_str() {
-            Some("assistant") => {
-                let message = &value["message"];
-                if let Some(name) = message["model"]
+    let mut by_message_id: BTreeMap<String, Tokens> = BTreeMap::new();
+    let completed = for_each_matching_json_line(
+        reader,
+        LineError::Abort,
+        &["assistant", "cost-state", "timestamp", "startTime", "cwd"],
+        |value| {
+            if started.is_none() {
+                started = parse_started(value);
+            }
+            if project.is_none() {
+                project = value["cwd"]
                     .as_str()
-                    .filter(|name| !name.is_empty() && *name != "<synthetic>")
-                {
-                    // shortcut: model switches use the latest model, split usage by model if needed.
-                    model = Some(name.to_owned());
-                }
-                add_usage(&message["usage"], &mut tokens);
+                    .filter(|cwd| !cwd.is_empty())
+                    .map(str::to_owned);
             }
-            Some("cost-state") => {
-                if let Some(cost) = value["totalCostUSD"]
-                    .as_f64()
-                    .filter(|cost| cost.is_finite())
-                {
-                    cost_usd = Some(cost);
+            match value["type"].as_str() {
+                Some("assistant") => {
+                    record_assistant(
+                        &value["message"],
+                        &mut model,
+                        &mut tokens,
+                        &mut by_message_id,
+                    );
                 }
+                Some("cost-state") => {
+                    if let Some(cost) = value["totalCostUSD"]
+                        .as_f64()
+                        .filter(|cost| cost.is_finite() && *cost >= 0.0)
+                    {
+                        cost_usd = Some(cost);
+                    }
+                }
+                _ => {}
             }
-            _ => {}
-        }
-        ControlFlow::Continue(())
-    });
+            ControlFlow::Continue(())
+        },
+    );
+    for usage in by_message_id.values() {
+        tokens.add(usage);
+    }
     completed.then_some(Session {
         source: Source::Claude,
         started: started?,
@@ -98,19 +102,49 @@ pub fn parse_transcript(reader: impl BufRead) -> Option<Session> {
     })
 }
 
-fn add_usage(usage: &Value, tokens: &mut Tokens) {
-    let (Some(input), Some(output)) = (
-        usage["input_tokens"].as_u64(),
-        usage["output_tokens"].as_u64(),
-    ) else {
+fn parse_started(value: &Value) -> Option<Timestamp> {
+    value["timestamp"]
+        .as_str()
+        .and_then(parse_timestamp)
+        .or_else(|| {
+            value["startTime"]
+                .as_i64()
+                .and_then(|millis| Timestamp::from_millisecond(millis).ok())
+        })
+}
+
+fn record_assistant(
+    message: &Value,
+    model: &mut Option<String>,
+    tokens: &mut Tokens,
+    by_message_id: &mut BTreeMap<String, Tokens>,
+) {
+    if let Some(name) = message["model"]
+        .as_str()
+        .filter(|name| !name.is_empty() && *name != "<synthetic>")
+    {
+        // shortcut: model switches use the latest model, split usage by model if needed.
+        *model = Some(name.to_owned());
+    }
+    let Some(usage) = parse_usage(&message["usage"]) else {
         return;
     };
-    tokens.add(&Tokens {
+    if let Some(id) = message["id"].as_str().filter(|id| !id.is_empty()) {
+        let _ = by_message_id.insert(id.to_owned(), usage);
+    } else {
+        tokens.add(&usage);
+    }
+}
+
+fn parse_usage(usage: &Value) -> Option<Tokens> {
+    let input = usage["input_tokens"].as_u64()?;
+    let output = usage["output_tokens"].as_u64()?;
+    Some(Tokens {
         input,
         output,
         cache_read: usage["cache_read_input_tokens"].as_u64().unwrap_or(0),
         cache_write: usage["cache_creation_input_tokens"].as_u64().unwrap_or(0),
-    });
+    })
 }
 
 #[cfg(test)]
@@ -259,6 +293,33 @@ mod tests {
         assert_eq!(read.sessions[0].source, Source::Claude);
         assert_eq!(read.sessions[0].model.as_deref(), Some("claude-sonnet-4-5"));
         assert_eq!(read.sessions[0].tokens.output, 2);
+    }
+
+    #[test]
+    fn deduplicates_streamed_message_ids_and_rejects_negative_cost() {
+        let text = concat!(
+            r#"{"timestamp":"2026-11-15T15:35:49Z","cwd":"/work/app"}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"id":"msg_1","model":"claude-sonnet-4-6","usage":{"input_tokens":100,"output_tokens":10,"cache_read_input_tokens":50}}}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"id":"msg_1","model":"claude-sonnet-4-6","usage":{"input_tokens":100,"output_tokens":45,"cache_read_input_tokens":50}}}"#,
+            "\n",
+            r#"{"type":"\u0061ssistant","message":{"id":"msg_2","model":"claude-sonnet-4-6","usage":{"input_tokens":20,"output_tokens":5}}}"#,
+            "\n",
+            r#"{"type":"cost-state","totalCostUSD":-2.5}"#,
+            "\n",
+        );
+        let session = parse_transcript(Cursor::new(text)).unwrap();
+        assert_eq!(
+            session.tokens,
+            Tokens {
+                input: 120,
+                output: 50,
+                cache_read: 50,
+                cache_write: 0,
+            }
+        );
+        assert_eq!(session.cost_usd, None);
     }
 
     proptest! {

@@ -1,17 +1,23 @@
 //! Reader for Grok Build sessions under `~/.grok/sessions`.
 //!
-//! Each session lives at `<root>/<url-encoded-cwd>/<session-id>/summary.json`.
-//! Grok Build does not record local token counts or USD costs, so sessions report zero usage.
+//! Each session lives at `<root>/<url-encoded-cwd>/<session-id>/summary.json`,
+//! with optional per-turn token usage and `costUsdTicks` in a sibling `updates.jsonl`.
 
 use std::ffi::OsStr;
 use std::fs;
-use std::io;
+use std::io::{self, BufRead};
+use std::ops::ControlFlow;
 use std::path::Path;
 
 use serde_json::Value;
 
-use crate::files::files_at_depth;
-use crate::model::{Read, Session, Source, Tokens, parse_timestamp};
+use crate::files::{
+    LineError, files_at_depth, for_each_matching_json_line, map_ordered_parallel, open_buffered,
+};
+use crate::model::{Read, Session, Source, Tokens, count_f64, parse_timestamp};
+
+/// xAI reports recorded costs in ticks of `1e-10` USD (`10_000_000_000` ticks = `$1`).
+const USD_PER_TICK: f64 = 1e-10;
 
 /// Reads every Grok Build session under `root` (`~/.grok/sessions`).
 /// A missing sessions directory is normal when Grok Build has not been used.
@@ -29,20 +35,37 @@ pub fn read_sessions(root: &Path) -> io::Result<Read> {
         skipped: found.unreadable,
         ..Read::default()
     };
-    for path in found.files {
-        if path.file_name() != Some(OsStr::new("summary.json")) {
-            continue;
-        }
-        match fs::read_to_string(&path)
-            .ok()
-            .as_deref()
-            .and_then(parse_summary)
-        {
+    let summary_paths: Vec<_> = found
+        .files
+        .into_iter()
+        .filter(|path| path.file_name() == Some(OsStr::new("summary.json")))
+        .collect();
+    let parsed = map_ordered_parallel(&summary_paths, |path| read_session_dir(path));
+    for item in parsed {
+        match item {
             Some(session) => read.sessions.push(session),
             None => read.skipped += 1,
         }
     }
     Ok(read)
+}
+
+fn read_session_dir(summary_path: &Path) -> Option<Session> {
+    let mut session = fs::read_to_string(summary_path)
+        .ok()
+        .as_deref()
+        .and_then(parse_summary)?;
+    let updates_path = summary_path.with_file_name("updates.jsonl");
+    match open_buffered(&updates_path) {
+        Ok(reader) => {
+            let (tokens, cost_usd) = parse_updates(reader)?;
+            session.tokens = tokens;
+            session.cost_usd = cost_usd;
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+    Some(session)
 }
 
 /// Parses a Grok Build `summary.json` document into a session.
@@ -68,10 +91,56 @@ pub fn parse_summary(text: &str) -> Option<Session> {
         started,
         project,
         model,
-        // shortcut: Grok Build summary.json does not record token counts or costs locally; upgrade if Grok starts persisting exact token usage.
         tokens: Tokens::default(),
         cost_usd: None,
     })
+}
+
+/// Sums per-turn token usage and recorded USD cost from a Grok Build `updates.jsonl` stream.
+///
+/// Only emits a recorded cost when every turn with tokens carries a valid `costUsdTicks` value;
+/// otherwise returns `None` for cost so the price table prices the whole session consistently.
+#[must_use]
+pub fn parse_updates(reader: impl BufRead) -> Option<(Tokens, Option<f64>)> {
+    let mut tokens = Tokens::default();
+    let mut cost_sum = 0.0;
+    let mut recorded_turns = 0usize;
+    let mut missing_cost = false;
+    let completed =
+        for_each_matching_json_line(reader, LineError::Abort, &["turn_completed"], |value| {
+            let update = &value["params"]["update"];
+            if update["sessionUpdate"].as_str() != Some("turn_completed") {
+                return ControlFlow::Continue(());
+            }
+            let usage = &update["usage"];
+            let (Some(input), Some(output)) = (
+                usage["inputTokens"].as_u64(),
+                usage["outputTokens"].as_u64(),
+            ) else {
+                return ControlFlow::Continue(());
+            };
+            let cache_read = usage["cachedReadTokens"].as_u64().unwrap_or(0);
+            let cache_write = usage["cacheCreationTokens"].as_u64().unwrap_or(0);
+            // Grok Build includes cached input in inputTokens and reasoning in outputTokens.
+            let turn_tokens = Tokens {
+                input: input.saturating_sub(cache_read).saturating_sub(cache_write),
+                output,
+                cache_read,
+                cache_write,
+            };
+            tokens.add(&turn_tokens);
+            if let Some(ticks) = usage["costUsdTicks"].as_u64() {
+                cost_sum += count_f64(ticks) * USD_PER_TICK;
+                recorded_turns += 1;
+            } else if turn_tokens.total() > 0 {
+                missing_cost = true;
+            }
+            ControlFlow::Continue(())
+        });
+    let cost_usd = (!missing_cost && recorded_turns > 0)
+        .then_some(cost_sum)
+        .filter(|cost| cost.is_finite());
+    completed.then_some((tokens, cost_usd))
 }
 
 #[cfg(test)]
@@ -178,10 +247,143 @@ mod tests {
         assert_eq!(session.cost_usd, None);
     }
 
+    #[test]
+    fn parse_updates_sums_turns_converts_ticks_and_drops_partial_cost() {
+        let updates = concat!(
+            r#"{"method":"session/update","params":{"update":{"sessionUpdate":"tool_call","usage":{"inputTokens":999,"outputTokens":999}}}}"#,
+            "\n",
+            r#"{"method":"session/update","params":{"update":{"sessionUpdate":"turn_completed","usage":{"inputTokens":68696,"outputTokens":480,"cachedReadTokens":68608,"cacheCreationTokens":0,"costUsdTicks":373600000}}}}"#,
+            "\n",
+            r#"{"method":"session/update","params":{"update":{"sessionUpdate":"turn_completed","usage":{"inputTokens":100,"outputTokens":20,"cachedReadTokens":40,"cacheCreationTokens":10,"costUsdTicks":200000000}}}}"#,
+            "\n",
+        );
+        let (tokens, cost) = parse_updates(io::Cursor::new(updates)).unwrap();
+        assert_eq!(
+            tokens,
+            Tokens {
+                input: 88 + 50,
+                output: 500,
+                cache_read: 68_648,
+                cache_write: 10,
+            }
+        );
+        assert!((cost.unwrap() - 0.057_36).abs() < 1e-12);
+
+        // A missing costUsdTicks on any token-bearing turn drops the recorded total so the table prices the whole session.
+        let partial = concat!(
+            r#"{"params":{"update":{"sessionUpdate":"turn_completed","usage":{"inputTokens":100,"outputTokens":10}}}}"#,
+            "\n",
+            r#"{"params":{"update":{"sessionUpdate":"turn_completed","usage":{"inputTokens":50,"outputTokens":5,"costUsdTicks":100000000}}}}"#,
+            "\n",
+        );
+        let (partial_tokens, partial_cost) = parse_updates(io::Cursor::new(partial)).unwrap();
+        assert_eq!(partial_tokens.total(), 165);
+        assert_eq!(partial_cost, None);
+
+        // Unicode-escaped sessionUpdate still passes the pre-filter.
+        let escaped = r#"{"params":{"update":{"sessionUpdate":"\u0074urn_completed","usage":{"inputTokens":10,"outputTokens":5,"costUsdTicks":50000000}}}}"#;
+        let (esc_tokens, esc_cost) = parse_updates(io::Cursor::new(escaped)).unwrap();
+        assert_eq!(esc_tokens.total(), 15);
+        assert!((esc_cost.unwrap() - 0.005).abs() < 1e-12);
+
+        // A zero-token turn with a recorded charge keeps that charge, and a zero-token turn
+        // without ticks does not invalidate recorded costs on token-bearing turns.
+        let zero_token_turns = concat!(
+            r#"{"params":{"update":{"sessionUpdate":"turn_completed","usage":{"inputTokens":0,"outputTokens":0,"costUsdTicks":50000000}}}}"#,
+            "\n",
+            r#"{"params":{"update":{"sessionUpdate":"turn_completed","usage":{"inputTokens":0,"outputTokens":0}}}}"#,
+            "\n",
+        );
+        let (zt_tokens, zt_cost) = parse_updates(io::Cursor::new(zero_token_turns)).unwrap();
+        assert_eq!(zt_tokens.total(), 0);
+        assert!((zt_cost.unwrap() - 0.005).abs() < 1e-12);
+
+        // An empty updates stream reports zero tokens and no recorded cost.
+        let (empty_tokens, empty_cost) = parse_updates(io::Cursor::new("")).unwrap();
+        assert_eq!(empty_tokens.total(), 0);
+        assert_eq!(empty_cost, None);
+
+        // Invalid UTF-8 after a valid turn rejects the updates stream instead of keeping partial usage.
+        let mut damaged = br#"{"params":{"update":{"sessionUpdate":"turn_completed","usage":{"inputTokens":10,"outputTokens":5,"costUsdTicks":50000000}}}}"#.to_vec();
+        damaged.extend_from_slice(b"\n\xff\xfe\n");
+        assert_eq!(parse_updates(io::Cursor::new(damaged)), None);
+    }
+
+    #[test]
+    fn read_sessions_skips_session_with_damaged_updates_stream() {
+        let root = ScratchDir::new("grok-damaged-updates");
+        let session_dir = root.join("%2Fwork%2Fapp/sess-bad");
+        fs::create_dir_all(&session_dir).unwrap();
+        fs::write(
+            session_dir.join("summary.json"),
+            r#"{"created_at":"2026-12-13T11:29:19Z","current_model_id":"grok-4.6","git_root_dir":"/work/app"}"#,
+        )
+        .unwrap();
+        fs::write(session_dir.join("updates.jsonl"), b"\xff\xfe\n").unwrap();
+
+        let read = read_sessions(&root).unwrap();
+        assert_eq!(read.sessions.len(), 0);
+        assert_eq!(read.skipped, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_sessions_skips_session_with_unreadable_updates_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = ScratchDir::new("grok-unreadable-updates");
+        let session_dir = root.join("%2Fwork%2Fapp/sess-locked");
+        fs::create_dir_all(&session_dir).unwrap();
+        fs::write(
+            session_dir.join("summary.json"),
+            r#"{"created_at":"2026-12-13T11:29:19Z","current_model_id":"grok-4.6","git_root_dir":"/work/app"}"#,
+        )
+        .unwrap();
+        let updates = session_dir.join("updates.jsonl");
+        fs::write(&updates, "{}\n").unwrap();
+        fs::set_permissions(&updates, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let read = read_sessions(&root);
+        fs::set_permissions(&updates, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let read = read.unwrap();
+        assert_eq!(read.sessions.len(), 0);
+        assert_eq!(read.skipped, 1);
+    }
+
+    #[test]
+    fn read_sessions_attaches_sibling_updates_usage_and_cost() {
+        let root = ScratchDir::new("grok-updates");
+        let session_dir = root.join("%2Fwork%2Fapp/sess-1");
+        fs::create_dir_all(&session_dir).unwrap();
+        fs::write(
+            session_dir.join("summary.json"),
+            r#"{"created_at":"2026-12-13T11:29:19Z","current_model_id":"grok-4.6","git_root_dir":"/work/app"}"#,
+        )
+        .unwrap();
+        fs::write(
+            session_dir.join("updates.jsonl"),
+            r#"{"params":{"update":{"sessionUpdate":"turn_completed","usage":{"inputTokens":200,"outputTokens":50,"cachedReadTokens":120,"costUsdTicks":1000000000}}}}"#,
+        )
+        .unwrap();
+
+        let read = read_sessions(&root).unwrap();
+        assert_eq!(read.sessions.len(), 1);
+        assert_eq!(read.sessions[0].tokens.input, 80);
+        assert_eq!(read.sessions[0].tokens.output, 50);
+        assert_eq!(read.sessions[0].tokens.cache_read, 120);
+        assert!((read.sessions[0].cost_usd.unwrap() - 0.1).abs() < 1e-12);
+    }
+
     proptest! {
         #[test]
         fn arbitrary_summary_text_never_panics(text in ".*") {
             let _ = parse_summary(&text);
+        }
+
+        #[test]
+        fn arbitrary_updates_text_never_panics(text in ".*") {
+            let _ = parse_updates(io::Cursor::new(text));
         }
     }
 }

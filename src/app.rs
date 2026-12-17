@@ -137,11 +137,12 @@ where
 {
     let dirs = SnapshotDirs::under(home);
 
+    let (source_reads, refresh_warning, prices_loaded, multipliers_loaded) =
+        load_inputs(home, &dirs, refresh_mode, now);
+
     let mut sessions: Vec<Session> = Vec::new();
-    for source in Source::ALL {
-        if let Some(warning) =
-            model::add_source(source.as_str(), read_source(source, home), &mut sessions)
-        {
+    for (source, result) in Source::ALL.into_iter().zip(source_reads) {
+        if let Some(warning) = model::add_source(source.as_str(), result, &mut sessions) {
             warn(err, warning);
         }
     }
@@ -150,10 +151,7 @@ where
         model::retain_since(&mut sessions, since);
     }
 
-    if let SourceRefresh::Online(download) = refresh_mode
-        && let Some(warning) =
-            refresh::refresh_prices(&dirs.prices, &dirs.multipliers, now, download)
-    {
+    if let Some(warning) = refresh_warning {
         warn(err, warning);
     }
 
@@ -161,14 +159,14 @@ where
         err,
         "price",
         "no price snapshot saved; sessions without a recorded cost are left blank",
-        prices::read(&dirs.prices),
+        prices_loaded,
         prices::PriceBook::is_empty,
     )?;
     let multiplier_book = read_book(
         err,
         "multiplier",
         "no multiplier snapshot saved; Droid sessions are left blank",
-        multipliers::read(&dirs.multipliers),
+        multipliers_loaded,
         multipliers::MultiplierBook::is_empty,
     )?;
     pricing::price_sessions(&mut sessions, &book, &multiplier_book);
@@ -177,6 +175,108 @@ where
     match report::write_report(out, &sessions, colors) {
         Err(error) if error.kind() != ErrorKind::BrokenPipe => Err(error.into()),
         _ => Ok(()),
+    }
+}
+
+type LoadedInputs = (
+    Vec<Result<model::Read, String>>,
+    Option<String>,
+    io::Result<Loaded<prices::PriceBook>>,
+    io::Result<Loaded<multipliers::MultiplierBook>>,
+);
+
+fn join_or_resume<T>(handle: std::thread::ScopedJoinHandle<'_, T>) -> T {
+    match handle.join() {
+        Ok(value) => value,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+fn spawn_source<'scope>(
+    scope: &'scope std::thread::Scope<'scope, '_>,
+    source: Source,
+    home: &'scope Path,
+) -> (
+    Source,
+    Option<std::thread::ScopedJoinHandle<'scope, Result<model::Read, String>>>,
+) {
+    let handle = std::thread::Builder::new()
+        .spawn_scoped(scope, move || read_source(source, home))
+        .ok();
+    (source, handle)
+}
+
+fn finish_source(
+    (source, handle): (
+        Source,
+        Option<std::thread::ScopedJoinHandle<'_, Result<model::Read, String>>>,
+    ),
+    home: &Path,
+) -> Result<model::Read, String> {
+    handle.map_or_else(|| read_source(source, home), join_or_resume)
+}
+
+fn load_books(
+    dirs: &SnapshotDirs,
+) -> (
+    io::Result<Loaded<prices::PriceBook>>,
+    io::Result<Loaded<multipliers::MultiplierBook>>,
+) {
+    std::thread::scope(|scope| {
+        let prices_handle = std::thread::Builder::new()
+            .spawn_scoped(scope, || prices::read(&dirs.prices))
+            .ok();
+        let multipliers_loaded = multipliers::read(&dirs.multipliers);
+        let prices_loaded =
+            prices_handle.map_or_else(|| prices::read(&dirs.prices), join_or_resume);
+        (prices_loaded, multipliers_loaded)
+    })
+}
+
+fn load_inputs<F>(
+    home: &Path,
+    dirs: &SnapshotDirs,
+    refresh_mode: SourceRefresh<F>,
+    now: Timestamp,
+) -> LoadedInputs
+where
+    F: FnOnce() -> Result<Downloads, Box<dyn Error>>,
+{
+    match refresh_mode {
+        SourceRefresh::Offline => std::thread::scope(|scope| {
+            let source_handles = Source::ALL.map(|source| spawn_source(scope, source, home));
+            let prices_handle = std::thread::Builder::new()
+                .spawn_scoped(scope, || prices::read(&dirs.prices))
+                .ok();
+            let multipliers_loaded = multipliers::read(&dirs.multipliers);
+            let source_reads = source_handles
+                .into_iter()
+                .map(|item| finish_source(item, home))
+                .collect();
+            let prices_loaded =
+                prices_handle.map_or_else(|| prices::read(&dirs.prices), join_or_resume);
+            (source_reads, None, prices_loaded, multipliers_loaded)
+        }),
+        SourceRefresh::Online(download) => {
+            // Run `download` on the calling thread so `F` does not need a `Send` bound.
+            let (source_reads, refresh_warning) = std::thread::scope(|scope| {
+                let source_handles = Source::ALL.map(|source| spawn_source(scope, source, home));
+                let warning =
+                    refresh::refresh_prices(&dirs.prices, &dirs.multipliers, now, download);
+                let reads = source_handles
+                    .into_iter()
+                    .map(|item| finish_source(item, home))
+                    .collect();
+                (reads, warning)
+            });
+            let (prices_loaded, multipliers_loaded) = load_books(dirs);
+            (
+                source_reads,
+                refresh_warning,
+                prices_loaded,
+                multipliers_loaded,
+            )
+        }
     }
 }
 

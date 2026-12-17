@@ -14,7 +14,7 @@ use jiff::Timestamp;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 
-use crate::files::files_at_depth;
+use crate::files::{files_at_depth, map_ordered_parallel};
 use crate::model::{Read, Session, Source, Tokens};
 
 /// Outcome of decoding a `store.db` `meta['0']` hex-encoded JSON payload.
@@ -47,26 +47,33 @@ pub fn read_sessions(root: &Path) -> io::Result<Read> {
         skipped: found.unreadable,
         ..Read::default()
     };
-    for path in found.files {
-        if path.file_name() != Some(OsStr::new("store.db")) {
-            continue;
+    let store_paths: Vec<_> = found
+        .files
+        .into_iter()
+        .filter(|path| path.file_name() == Some(OsStr::new("store.db")))
+        .collect();
+    let parsed = map_ordered_parallel(&store_paths, |path| match read_store(path) {
+        Some(StoreMeta::Session { started, model }) => {
+            let project = fs::read_to_string(path.with_file_name("meta.json"))
+                .ok()
+                .and_then(|text| parse_project(&text));
+            Some(Some(Session {
+                source: Source::Cursor,
+                started,
+                project,
+                model,
+                // shortcut: Cursor Agent CLI store.db does not record token counts or costs locally; upgrade if Cursor starts persisting exact token usage.
+                tokens: Tokens::default(),
+                cost_usd: None,
+            }))
         }
-        match read_store(&path) {
-            Some(StoreMeta::Session { started, model }) => {
-                let project = fs::read_to_string(path.with_file_name("meta.json"))
-                    .ok()
-                    .and_then(|text| parse_project(&text));
-                read.sessions.push(Session {
-                    source: Source::Cursor,
-                    started,
-                    project,
-                    model,
-                    // shortcut: Cursor Agent CLI store.db does not record token counts or costs locally; upgrade if Cursor starts persisting exact token usage.
-                    tokens: Tokens::default(),
-                    cost_usd: None,
-                });
-            }
-            Some(StoreMeta::Subagent) => {}
+        Some(StoreMeta::Subagent) => Some(None),
+        None => None,
+    });
+    for outcome in parsed {
+        match outcome {
+            Some(Some(session)) => read.sessions.push(session),
+            Some(None) => {}
             None => read.skipped += 1,
         }
     }
