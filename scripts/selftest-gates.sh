@@ -23,6 +23,10 @@ printf '%s\n' "src/agy.rs:79:42: replace | with ^ in model_from_db" >scripts/kno
 
 failures=()
 
+# The stub records the TMPDIR cargo-mutants would use; kept outside the fixture so snapshot trees stay clean.
+STUB_RECORD=$(mktemp) || exit 2
+trap 'cd / && rm -rf "$scratch" && rm -f "$STUB_RECORD"' EXIT
+
 # check NAME WANT GOT: records a failure when GOT is not WANT.
 check() {
     if [[ $2 == "$3" ]]; then
@@ -35,6 +39,7 @@ check() {
 
 # Stands in for cargo. Each case writes the verdict files that cargo-mutants would write, then returns its exit status.
 cargo() {
+    printf '%s\n' "${TMPDIR:-}" >"${STUB_RECORD:-/dev/null}"
     mkdir -p mutants.out
     : >mutants.out/caught.txt
     : >mutants.out/missed.txt
@@ -85,6 +90,25 @@ expect_verdict known_missed_shifted 0
 expect_verdict unknown_missed 1
 expect_verdict timed_out 1
 expect_verdict stopped 1
+
+# run_mutants keeps cargo-mutants' workspace copies off the size-capped /tmp tmpfs.
+(
+    unset TMPDIR
+    STUB=nothing_found run_mutants --timeout 60 >/dev/null 2>&1
+    stub_tmpdir=$(cat "$STUB_RECORD")
+    if [[ -w /var/tmp ]]; then
+        [[ $stub_tmpdir == /var/tmp/cargo-mutants.* && ! -e $stub_tmpdir ]]
+    else
+        [[ -z $stub_tmpdir ]]
+    fi
+) >/dev/null 2>&1
+check "unset TMPDIR redirected to /var/tmp and removed after the run" 0 "$?"
+(
+    export TMPDIR=/tmp/droid-usage-selftest
+    STUB=nothing_found run_mutants --timeout 60 >/dev/null 2>&1
+    [[ $(cat "$STUB_RECORD") == /tmp/droid-usage-selftest ]]
+) >/dev/null 2>&1
+check "preset TMPDIR honored by run_mutants" 0 "$?"
 
 check "time limit, no mutants" 90 "$(time_limit 0)"
 check "time limit, 32 mutants" 170 "$(time_limit 32)"
