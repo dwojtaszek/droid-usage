@@ -7,7 +7,7 @@ use std::path::Path;
 
 use common::ScratchDir;
 use droid_usage::prices::{self, PriceBook};
-use droid_usage::{agy, cursor, droid, multipliers, opencode, pricing};
+use droid_usage::{agy, claude, cursor, droid, grok, multipliers, opencode, pricing};
 use jiff::Timestamp;
 use jiff::civil::Date;
 use rusqlite::{Connection, params};
@@ -349,4 +349,48 @@ fn cursor_reads_top_level_sessions_and_skips_subagents() {
         Some("/work/cursor-proj")
     );
     assert_eq!(read.sessions[0].model.as_deref(), Some("grok-4.6"));
+}
+
+#[test]
+fn grok_reads_summary_sessions() {
+    let root = ScratchDir::new("grok");
+    let session = root.join("%2Fwork%2Fgrok-proj/session-1");
+    write(
+        &session.join("summary.json"),
+        r#"{"created_at":"2026-12-13T11:29:19Z","current_model_id":"grok-4.6","git_root_dir":"/work/grok-proj"}"#,
+    );
+
+    let read = grok::read_sessions(&root).unwrap();
+    assert_eq!(read.sessions.len(), 1);
+    assert_eq!(read.skipped, 0);
+    assert_eq!(read.sessions[0].source.as_str(), "grok");
+    assert_eq!(read.sessions[0].project.as_deref(), Some("/work/grok-proj"));
+    assert_eq!(read.sessions[0].model.as_deref(), Some("grok-4.6"));
+}
+
+#[test]
+fn claude_reads_jsonl_sessions() {
+    let root = ScratchDir::new("claude");
+    write(
+        &root.join("-work-claude-proj/sess-1.jsonl"),
+        concat!(
+            r#"{"timestamp":"2026-11-15T15:35:49Z","cwd":"/work/claude-proj"}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"model":"claude-sonnet-4-5","usage":{"input_tokens":10,"output_tokens":5}}}"#,
+            "\n",
+            r#"{"type":"cost-state","totalCostUSD":0.4}"#,
+            "\n",
+        ),
+    );
+
+    let read = claude::read_sessions(&root).unwrap();
+    assert_eq!(read.sessions.len(), 1);
+    assert_eq!(read.skipped, 0);
+    assert_eq!(read.sessions[0].source.as_str(), "claude");
+    assert_eq!(
+        read.sessions[0].project.as_deref(),
+        Some("/work/claude-proj")
+    );
+    assert_eq!(read.sessions[0].model.as_deref(), Some("claude-sonnet-4-5"));
+    assert_eq!(read.sessions[0].cost_usd, Some(0.4));
 }

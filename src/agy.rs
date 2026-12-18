@@ -1,19 +1,27 @@
 //! Reader for agy (Antigravity CLI) conversations.
 
-use std::fs::File;
-use std::io::{self, BufRead, BufReader, ErrorKind};
+use std::io::{self, BufRead, ErrorKind};
 use std::ops::ControlFlow;
 use std::path::Path;
 
 use jiff::Timestamp;
 use rusqlite::{Connection, OpenFlags};
 
-use crate::files::{LineError, for_each_json_line};
+use crate::files::{LineError, for_each_matching_json_line, map_ordered_parallel, open_buffered};
 use crate::model::{Read, Session, Source, Tokens, parse_timestamp};
 
 /// Model name prefixes to look for inside agy's binary metadata (mirrored as `AGY_MODEL_PREFIXES` in `tests/golden/anonymize.py`).
 // shortcut: model names are found by prefix in a binary blob, so other providers show as unknown and a conversation that used several models reports only the first; upgrade when agy stores the model id as a plain field.
 const MODEL_PREFIXES: [&str; 3] = ["gemini-", "claude-", "gpt-"];
+
+enum ConversationOutcome {
+    Missing,
+    Skipped,
+    Session {
+        session: Session,
+        model_unreadable: bool,
+    },
+}
 
 /// Reads every agy conversation under `root` (the `antigravity-cli` folder). Usage comes from each conversation's transcript, and the model from its database.
 ///
@@ -25,62 +33,82 @@ pub fn read_sessions(root: &Path) -> io::Result<Read> {
         .map(|entry| entry.map(|entry| entry.path()))
         .collect::<io::Result<_>>()?;
     dirs.sort();
+    let outcomes = map_ordered_parallel(&dirs, |dir| read_conversation(root, dir));
     let mut read = Read::default();
-    for dir in dirs {
-        let Some(id) = dir.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        let transcript = dir.join(".system_generated/logs/transcript.jsonl");
-        let file = match File::open(&transcript) {
-            Ok(file) => file,
-            // Some conversations never wrote a transcript; there is nothing to count.
-            Err(err) if err.kind() == ErrorKind::NotFound => continue,
-            Err(_) => {
-                read.skipped += 1;
-                continue;
+    for outcome in outcomes {
+        match outcome {
+            ConversationOutcome::Missing => {}
+            ConversationOutcome::Skipped => read.skipped += 1,
+            ConversationOutcome::Session {
+                session,
+                model_unreadable,
+            } => {
+                if model_unreadable {
+                    read.models_unreadable += 1;
+                }
+                read.sessions.push(session);
             }
-        };
-        let Some((started, tokens)) = parse_transcript(BufReader::new(file)) else {
-            read.skipped += 1;
-            continue;
-        };
-        let db = root.join("conversations").join(format!("{id}.db"));
-        let model = if matches!(db.try_exists(), Ok(false)) {
-            None
-        } else if let Ok(model) = model_from_db(&db) {
-            model
-        } else {
-            read.models_unreadable += 1;
-            None
-        };
-        read.sessions.push(Session {
+        }
+    }
+    Ok(read)
+}
+
+fn read_conversation(root: &Path, dir: &Path) -> ConversationOutcome {
+    let Some(id) = dir.file_name().and_then(|name| name.to_str()) else {
+        return ConversationOutcome::Missing;
+    };
+    let transcript = dir.join(".system_generated/logs/transcript.jsonl");
+    let reader = match open_buffered(&transcript) {
+        Ok(reader) => reader,
+        // Some conversations never wrote a transcript; there is nothing to count.
+        Err(err) if err.kind() == ErrorKind::NotFound => return ConversationOutcome::Missing,
+        Err(_) => return ConversationOutcome::Skipped,
+    };
+    let Some((started, tokens)) = parse_transcript(reader) else {
+        return ConversationOutcome::Skipped;
+    };
+    let db = root.join("conversations").join(format!("{id}.db"));
+    let (model, model_unreadable) = if matches!(db.try_exists(), Ok(false)) {
+        (None, false)
+    } else if let Ok(model) = model_from_db(&db) {
+        (model, false)
+    } else {
+        (None, true)
+    };
+    ConversationOutcome::Session {
+        session: Session {
             source: Source::Agy,
             started,
             project: None,
             model,
             tokens,
             cost_usd: None,
-        });
+        },
+        model_unreadable,
     }
-    Ok(read)
 }
 
 /// Earliest timestamp and summed usage from one transcript. Lines that do not parse are skipped.
 pub fn parse_transcript(reader: impl BufRead) -> Option<(Timestamp, Tokens)> {
     let mut started: Option<Timestamp> = None;
     let mut tokens = Tokens::default();
-    let _ = for_each_json_line(reader, LineError::Skip, |value| {
-        if let Some(at) = value["created_at"].as_str().and_then(parse_timestamp) {
-            started = Some(started.map_or(at, |first| first.min(at)));
-        }
-        tokens.add(&Tokens {
-            input: value["input_tokens"].as_u64().unwrap_or(0),
-            output: value["output_tokens"].as_u64().unwrap_or(0),
-            cache_read: value["cache_read_tokens"].as_u64().unwrap_or(0),
-            cache_write: 0,
-        });
-        ControlFlow::Continue(())
-    });
+    let _ = for_each_matching_json_line(
+        reader,
+        LineError::Skip,
+        &["created_at", "_tokens"],
+        |value| {
+            if let Some(at) = value["created_at"].as_str().and_then(parse_timestamp) {
+                started = Some(started.map_or(at, |first| first.min(at)));
+            }
+            tokens.add(&Tokens {
+                input: value["input_tokens"].as_u64().unwrap_or(0),
+                output: value["output_tokens"].as_u64().unwrap_or(0),
+                cache_read: value["cache_read_tokens"].as_u64().unwrap_or(0),
+                cache_write: 0,
+            });
+            ControlFlow::Continue(())
+        },
+    );
     started.map(|started| (started, tokens))
 }
 
@@ -95,9 +123,10 @@ fn model_from_db(path: &Path) -> rusqlite::Result<Option<String>> {
 
 fn model_from_conn(conn: &Connection) -> rusqlite::Result<Option<String>> {
     let mut stmt = conn.prepare("SELECT data FROM gen_metadata ORDER BY idx")?;
-    let blobs = stmt.query_map([], |row| row.get::<_, Vec<u8>>(0))?;
-    for blob in blobs {
-        if let Some(name) = first_model_name(&blob?) {
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let blob = row.get_ref(0)?.as_blob()?;
+        if let Some(name) = first_model_name(blob) {
             return Ok(Some(name));
         }
     }
@@ -107,12 +136,13 @@ fn model_from_conn(conn: &Connection) -> rusqlite::Result<Option<String>> {
 /// Splits the blob on anything that cannot be part of a model id and returns the first token with a known prefix.
 pub fn first_model_name(blob: &[u8]) -> Option<String> {
     blob.split(|byte| !(byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_')))
-        .filter_map(|token| std::str::from_utf8(token).ok())
         .find(|token| {
-            MODEL_PREFIXES
-                .iter()
-                .any(|prefix| token.starts_with(prefix))
+            token.len() >= 4
+                && MODEL_PREFIXES
+                    .iter()
+                    .any(|prefix| token.starts_with(prefix.as_bytes()))
         })
+        .and_then(|token| std::str::from_utf8(token).ok())
         .map(str::to_owned)
 }
 
@@ -251,6 +281,18 @@ mod tests {
             None,
             "no model name is returned without the prefix"
         );
+    }
+
+    #[test]
+    fn text_row_before_blob_is_rejected_not_accepted_as_model() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE gen_metadata (idx INTEGER, data BLOB);
+             INSERT INTO gen_metadata VALUES (0, 'gpt-5.6-text');
+             INSERT INTO gen_metadata VALUES (1, X'0067656D696E692D342D6E656F6E00');",
+        )
+        .unwrap();
+        assert!(model_from_conn(&conn).is_err());
     }
 
     #[test]

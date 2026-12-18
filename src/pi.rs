@@ -1,13 +1,14 @@
 //! Reader for Pi sessions under `~/.pi/agent/sessions`.
 
-use std::fs::File;
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufRead};
 use std::ops::ControlFlow;
 use std::path::Path;
 
 use serde_json::Value;
 
-use crate::files::{LineError, files_at_depth, for_each_json_line};
+use crate::files::{
+    LineError, files_at_depth, for_each_matching_json_line, map_ordered_parallel, open_buffered,
+};
 use crate::model::{Read, Session, Source, Tokens, parse_timestamp};
 
 /// Reads every Pi session under the given sessions directory.
@@ -27,11 +28,11 @@ pub fn read_sessions(root: &Path) -> io::Result<Read> {
         skipped: found.unreadable,
         ..Read::default()
     };
-    for path in found.files {
-        match File::open(path)
-            .ok()
-            .and_then(|file| parse_transcript(BufReader::new(file)))
-        {
+    let parsed = map_ordered_parallel(&found.files, |path| {
+        open_buffered(path).ok().and_then(parse_transcript)
+    });
+    for item in parsed {
+        match item {
             Some(session) => read.sessions.push(session),
             None => read.skipped += 1,
         }
@@ -45,35 +46,40 @@ pub fn read_sessions(root: &Path) -> io::Result<Read> {
 pub fn parse_transcript(reader: impl BufRead) -> Option<Session> {
     let (mut started, mut project, mut model, mut cost_usd) = (None, None, None, None);
     let mut tokens = Tokens::default();
-    let completed = for_each_json_line(reader, LineError::Abort, |value| {
-        match value["type"].as_str() {
-            Some("session") if started.is_none() => {
-                started = value["timestamp"].as_str().and_then(parse_timestamp);
-                project = value["cwd"].as_str().map(str::to_owned);
-            }
-            Some("model_change") => {
-                // shortcut: model switches use the latest model, split usage by model if needed.
-                if let Some(name) = value["modelId"].as_str() {
-                    model = Some(name.to_owned());
+    let completed = for_each_matching_json_line(
+        reader,
+        LineError::Abort,
+        &["session", "model", "usage"],
+        |value| {
+            match value["type"].as_str() {
+                Some("session") if started.is_none() => {
+                    started = value["timestamp"].as_str().and_then(parse_timestamp);
+                    project = value["cwd"].as_str().map(str::to_owned);
                 }
-            }
-            Some("message") => {
-                let message = &value["message"];
-                if let Some(name) = message["model"].as_str() {
-                    model = Some(name.to_owned());
+                Some("model_change") => {
+                    // shortcut: model switches use the latest model, split usage by model if needed.
+                    if let Some(name) = value["modelId"].as_str() {
+                        model = Some(name.to_owned());
+                    }
                 }
-                add_usage(&message["usage"], &mut tokens, &mut cost_usd);
-            }
-            Some("usage" | "compaction" | "branch_summary") => {
-                if let Some(name) = value["model"].as_str() {
-                    model = Some(name.to_owned());
+                Some("message") => {
+                    let message = &value["message"];
+                    if let Some(name) = message["model"].as_str() {
+                        model = Some(name.to_owned());
+                    }
+                    add_usage(&message["usage"], &mut tokens, &mut cost_usd);
                 }
-                add_usage(&value["usage"], &mut tokens, &mut cost_usd);
+                Some("usage" | "compaction" | "branch_summary") => {
+                    if let Some(name) = value["model"].as_str() {
+                        model = Some(name.to_owned());
+                    }
+                    add_usage(&value["usage"], &mut tokens, &mut cost_usd);
+                }
+                _ => {}
             }
-            _ => {}
-        }
-        ControlFlow::Continue(())
-    });
+            ControlFlow::Continue(())
+        },
+    );
     completed.then_some(Session {
         source: Source::Pi,
         started: started?,
@@ -279,6 +285,21 @@ mod tests {
         let read = read.unwrap();
         assert_eq!(read.sessions.len(), 1, "the readable session is kept");
         assert_eq!(read.skipped, 2, "both unreadable entries are counted");
+    }
+
+    #[test]
+    fn unicode_escaped_records_pass_prefilter() {
+        let text = concat!(
+            r#"{"type":"\u0073ession","timestamp":"2026-10-05T15:04:35Z","cwd":"/work/esc"}"#,
+            "\n",
+            r#"{"type":"message","message":{"\u006dodel":"gpt-5.6","\u0075sage":{"input":7,"output":3}}}"#,
+            "\n",
+        );
+        let session = parse_transcript(Cursor::new(text)).unwrap();
+        assert_eq!(session.project.as_deref(), Some("/work/esc"));
+        assert_eq!(session.model.as_deref(), Some("gpt-5.6"));
+        assert_eq!(session.tokens.input, 7);
+        assert_eq!(session.tokens.output, 3);
     }
 
     proptest! {

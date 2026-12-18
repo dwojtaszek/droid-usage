@@ -527,13 +527,38 @@ mod tests {
             "a flash model keeps its own name as its list key"
         );
         assert_eq!(
+            list_key("gpt-6.3-astra"),
+            Some("gpt-6.3-astra"),
+            "a new first-party GPT model maps to its list key"
+        );
+        assert_eq!(
+            list_key("gpt-6.3-astra-fast"),
+            Some("gpt-6.3-astra"),
+            "a fast suffix on a new GPT model strips to the base list key"
+        );
+        assert_eq!(
+            list_key("claude-fable-5.1"),
+            Some("claude-fable-5-1"),
+            "a dotted Claude id maps to the hyphenated first-party list key"
+        );
+        assert_eq!(
+            list_key("muse-spark-1.2"),
+            Some("meta/muse-spark-1.2"),
+            "Muse Spark maps to the first-party Meta list key"
+        );
+        assert_eq!(
+            list_key("muse-spark-1.3"),
+            Some("meta/muse-spark-1.3"),
+            "Muse Spark 1.3 maps to the first-party Meta list key"
+        );
+        assert_eq!(
             list_key("deepseek-v4.1-flash"),
             None,
             "an unknown model has no list key"
         );
     }
 
-    /// The models page as the live source served it on 2026-10-25, unchanged.
+    /// The models page as the live source served it on 2026-12-13, unchanged.
     const RECORDED_PAGE: &str = include_str!("../tests/recorded/models-page.md");
 
     #[test]

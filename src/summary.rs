@@ -34,7 +34,10 @@ impl Totals {
         if used {
             self.with_usage += 1;
         }
-        match session.cost_usd {
+        match session
+            .cost_usd
+            .filter(|cost| cost.is_finite() && *cost >= 0.0 && (self.cost_usd + *cost).is_finite())
+        {
             Some(cost) => {
                 self.priced += 1;
                 self.cost_usd += cost;
@@ -153,6 +156,37 @@ mod tests {
 
     fn as_u64(count: usize) -> u64 {
         u64::try_from(count).expect("a test has few sessions")
+    }
+
+    #[test]
+    fn non_finite_and_negative_costs_are_ignored_in_totals() {
+        let mut totals = Totals::default();
+        for bad in [f64::NAN, f64::INFINITY, -1.0] {
+            let mut s = session_on(date(2026, 10, 5), 100);
+            s.cost_usd = Some(bad);
+            totals.add_session(&s);
+        }
+        assert_eq!(totals.sessions, 3);
+        assert_eq!(totals.priced, 0);
+        assert_eq!(totals.unpriced, 3);
+        assert_eq!(totals.cost_usd, 0.0);
+        assert_eq!(totals.priced_tokens, 0);
+
+        // Large finite costs whose sum stays finite (even though their product overflows) are kept.
+        let mut big = session_on(date(2026, 10, 5), 100);
+        big.cost_usd = Some(1e200);
+        totals.add_session(&big);
+        totals.add_session(&big);
+        assert_eq!(totals.priced, 2);
+
+        // Overflowing finite sum keeps the aggregate finite instead of displaying `inf`.
+        let mut huge = session_on(date(2026, 10, 5), 100);
+        huge.cost_usd = Some(1e308);
+        totals.add_session(&huge);
+        totals.add_session(&huge);
+        assert!(totals.cost_usd.is_finite());
+        assert_eq!(totals.priced, 3);
+        assert_eq!(totals.unpriced, 4);
     }
 
     #[test]

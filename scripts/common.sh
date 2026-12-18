@@ -12,7 +12,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 2
 export PATH="$HOME/.cargo/bin:$PATH"
 
 # Lower bound for the number of tests. Raise it when tests are added. Lowering it needs the user's approval.
-MIN_TEST_COUNT=226
+MIN_TEST_COUNT=263
 
 failed_steps=()
 
@@ -157,8 +157,21 @@ check_mutants_judged() {
 
 # run_mutants ARGS...: runs cargo-mutants, then judges its misses against the known-equivalent list.
 run_mutants() {
-    test_env cargo mutants "$@"
-    local code=$?
+    # cargo-mutants copies the workspace into TMPDIR; /tmp is a size-capped tmpfs, so default to a fresh /var/tmp dir.
+    local mut_tmp code
+    mut_tmp=
+    if [[ -z ${TMPDIR:-} ]]; then
+        mut_tmp=$(mktemp -d /var/tmp/cargo-mutants.XXXXXX 2>/dev/null || true)
+    fi
+    if [[ -n $mut_tmp ]]; then
+        TMPDIR=$mut_tmp test_env cargo mutants "$@"
+    else
+        test_env cargo mutants "$@"
+    fi
+    code=$?
+    if [[ -n $mut_tmp ]]; then
+        rm -rf "$mut_tmp"
+    fi
     local status=0
     case $code in
         0) ;;

@@ -20,17 +20,23 @@ pub enum Source {
     Pi,
     /// Cursor Agent CLI sessions under `~/.cursor/chats`.
     Cursor,
+    /// Grok Build sessions under `~/.grok/sessions`.
+    Grok,
+    /// Claude Code sessions under `~/.claude/projects`.
+    Claude,
 }
 
 impl Source {
     /// Every supported source, in canonical read order.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::Droid,
         Self::OpenCode,
         Self::Agy,
         Self::Codex,
         Self::Pi,
         Self::Cursor,
+        Self::Grok,
+        Self::Claude,
     ];
 
     /// Canonical lowercase name of this source, used in warnings and reports.
@@ -43,6 +49,8 @@ impl Source {
             Self::Codex => "codex",
             Self::Pi => "pi",
             Self::Cursor => "cursor",
+            Self::Grok => "grok",
+            Self::Claude => "claude",
         }
     }
 }

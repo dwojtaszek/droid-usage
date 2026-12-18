@@ -70,7 +70,13 @@ fn walk_suffix(root: &Path, suffix: &str, target_depth: Option<usize>) -> io::Re
         let collect_files = target_depth.is_none_or(|target| depth == target);
         let mut children = Vec::new();
         sort_entries(
-            entries.map(|entry| entry.map(|entry| entry.path())),
+            entries.map(|entry| {
+                entry.map(|entry| {
+                    let path = entry.path();
+                    let is_dir = is_dir_entry(&entry, &path);
+                    (path, is_dir)
+                })
+            }),
             suffix,
             collect_files.then_some(&mut found.files),
             &mut found.unreadable,
@@ -84,6 +90,14 @@ fn walk_suffix(root: &Path, suffix: &str, target_depth: Option<usize>) -> io::Re
     Ok(found)
 }
 
+fn is_dir_entry(entry: &fs::DirEntry, path: &Path) -> bool {
+    entry
+        .file_type()
+        .ok()
+        .filter(|kind| !kind.is_symlink())
+        .map_or_else(|| path.is_dir(), |kind| kind.is_dir())
+}
+
 fn has_suffix(path: &Path, suffix: &str) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
@@ -92,18 +106,18 @@ fn has_suffix(path: &Path, suffix: &str) -> bool {
 
 /// Sorts one folder's entries: subfolders are queued in `pending` (when descending) and matching files go to `files` (when collecting at this depth). An entry that cannot be read is counted in `unreadable`.
 fn sort_entries(
-    entries: impl Iterator<Item = io::Result<PathBuf>>,
+    entries: impl Iterator<Item = io::Result<(PathBuf, bool)>>,
     suffix: &str,
     mut files: Option<&mut Vec<PathBuf>>,
     unreadable: &mut usize,
     mut pending: Option<&mut Vec<PathBuf>>,
 ) {
     for entry in entries {
-        let Ok(path) = entry else {
+        let Ok((path, is_dir)) = entry else {
             *unreadable += 1;
             continue;
         };
-        if path.is_dir() {
+        if is_dir {
             if let Some(queue) = pending.as_deref_mut() {
                 queue.push(path);
             }
@@ -115,12 +129,34 @@ fn sort_entries(
     }
 }
 
-/// Streams JSONL from `reader` line by line, skipping invalid JSON lines and reusing one line buffer.
-///
-/// Returns `true` when finished (or stopped early by `visit`), or `false` when `on_error` is [`LineError::Abort`] and a line fails to read.
+/// Streams a JSON-lines reader, passing each parsed JSON value to `visit`. Invalid JSON lines are skipped; reading stops early when `visit` returns `Break`. Returns `false` only if a line read failed under [`LineError::Abort`].
 pub fn for_each_json_line(
+    reader: impl BufRead,
+    on_error: LineError,
+    visit: impl FnMut(&Value) -> ControlFlow<()>,
+) -> bool {
+    for_each_matching_json_line(reader, on_error, &[""], visit)
+}
+
+/// Opens a file with a 64 KiB read buffer for streaming session logs.
+///
+/// # Errors
+///
+/// Returns an I/O error if the file cannot be opened.
+pub fn open_buffered(path: &Path) -> io::Result<io::BufReader<fs::File>> {
+    Ok(io::BufReader::with_capacity(
+        64 * 1024,
+        fs::File::open(path)?,
+    ))
+}
+
+/// Streams JSONL from `reader`, calling `serde_json` only on lines containing any needle in `needles` (or `\u`, so JSON unicode escapes never bypass `visit`).
+///
+/// Every line is still read as UTF-8 so [`LineError::Abort`] behaves identically to [`for_each_json_line`].
+pub fn for_each_matching_json_line(
     mut reader: impl BufRead,
     on_error: LineError,
+    needles: &[&str],
     mut visit: impl FnMut(&Value) -> ControlFlow<()>,
 ) -> bool {
     let mut line = String::new();
@@ -129,6 +165,11 @@ pub fn for_each_json_line(
         match reader.read_line(&mut line) {
             Ok(0) => return true,
             Ok(_) => {
+                let matched =
+                    needles.iter().any(|needle| line.contains(needle)) || line.contains("\\u");
+                if !matched {
+                    continue;
+                }
                 let Ok(value) = serde_json::from_str::<Value>(&line) else {
                     continue;
                 };
@@ -142,6 +183,63 @@ pub fn for_each_json_line(
             },
         }
     }
+}
+
+fn run_worker<T, U>(
+    items: &[T],
+    next: &std::sync::atomic::AtomicUsize,
+    f: &(impl Fn(&T) -> U + Sync),
+) -> Vec<(usize, U)> {
+    let mut local = Vec::new();
+    loop {
+        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if idx >= items.len() {
+            return local;
+        }
+        local.push((idx, f(&items[idx])));
+    }
+}
+
+/// Maps `f` over `items` in parallel across scoped worker threads, preserving input order.
+///
+/// Uses lock-free index claiming so one large file never stalls a chunk of smaller files.
+pub fn map_ordered_parallel<T, U>(items: &[T], f: impl Fn(&T) -> U + Sync) -> Vec<U>
+where
+    T: Sync,
+    U: Send,
+{
+    let workers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(items.len());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let buckets = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers.saturating_sub(1));
+        for _ in 1..workers {
+            let next_ref = &next;
+            let f_ref = &f;
+            if let Ok(handle) = std::thread::Builder::new()
+                .spawn_scoped(scope, move || run_worker(items, next_ref, f_ref))
+            {
+                handles.push(handle);
+            }
+        }
+        let mut all = Vec::with_capacity(handles.len() + 1);
+        all.push(run_worker(items, &next, &f));
+        for handle in handles {
+            match handle.join() {
+                Ok(bucket) => all.push(bucket),
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
+        }
+        all
+    });
+    let mut ordered: Vec<Option<U>> = (0..items.len()).map(|_| None).collect();
+    for bucket in buckets {
+        for (idx, value) in bucket {
+            ordered[idx] = Some(value);
+        }
+    }
+    ordered.into_iter().flatten().collect()
 }
 
 #[cfg(test)]
@@ -257,12 +355,27 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn follows_symlinked_subdirectories_without_losing_files() {
+        let root = ScratchDir::new("files-symlink-dir");
+        let target = ScratchDir::new("files-symlink-target");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("a.jsonl"), "{}").unwrap();
+        std::os::unix::fs::symlink(&*target, root.join("linked")).unwrap();
+
+        let found = files_with_suffix(&root, ".jsonl").unwrap();
+        assert_eq!(found.files, vec![root.join("linked").join("a.jsonl")]);
+        assert_eq!(found.unreadable, 0);
+    }
+
     #[test]
     fn an_unreadable_entry_is_counted_and_the_others_are_sorted() {
         let entries = vec![
-            Ok(PathBuf::from("/nowhere/a.jsonl")),
+            Ok((PathBuf::from("/nowhere/a.jsonl"), false)),
             Err(io::Error::other("entry vanished")),
-            Ok(PathBuf::from("/nowhere/notes.txt")),
+            Ok((PathBuf::from("/nowhere/notes.txt"), false)),
         ];
         let mut found = Found::default();
         let mut pending = Vec::new();
@@ -320,5 +433,43 @@ mod tests {
         });
         assert!(!completed);
         assert_eq!(aborted, [1]);
+    }
+
+    #[test]
+    fn matching_jsonl_skips_unmatched_lines_and_still_aborts_on_bad_utf8() {
+        let data =
+            b"{\"k\":\"keep\",\"n\":1}\n{\"k\":\"drop\",\"n\":2}\n\xff\n{\"k\":\"keep\",\"n\":3}\n";
+
+        let mut kept = Vec::new();
+        let completed =
+            for_each_matching_json_line(data.as_slice(), LineError::Skip, &["keep"], |val| {
+                if let Some(n) = val["n"].as_u64() {
+                    kept.push(n);
+                }
+                ControlFlow::Continue(())
+            });
+        assert!(completed);
+        assert_eq!(kept, [1, 3]);
+
+        let mut aborted = Vec::new();
+        let completed =
+            for_each_matching_json_line(data.as_slice(), LineError::Abort, &["keep"], |val| {
+                if let Some(n) = val["n"].as_u64() {
+                    aborted.push(n);
+                }
+                ControlFlow::Continue(())
+            });
+        assert!(!completed);
+        assert_eq!(aborted, [1]);
+    }
+
+    #[test]
+    fn map_ordered_parallel_preserves_order_for_small_and_large_batches() {
+        for len in [0usize, 1, 3, 4, 17, 64] {
+            let input: Vec<usize> = (0..len).collect();
+            let got = map_ordered_parallel(&input, |&n| n * 3 + 1);
+            let want: Vec<usize> = input.iter().map(|&n| n * 3 + 1).collect();
+            assert_eq!(got, want, "mismatch for len={len}");
+        }
     }
 }

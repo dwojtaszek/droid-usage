@@ -8,7 +8,9 @@ use std::path::Path;
 use jiff::Timestamp;
 use serde_json::Value;
 
-use crate::files::{LineError, files_with_suffix, for_each_json_line};
+use crate::files::{
+    LineError, files_with_suffix, for_each_matching_json_line, map_ordered_parallel,
+};
 use crate::model::{Read, Session, Source, Tokens, parse_timestamp};
 
 /// Reads every Droid session under `root`. Each session is a `<id>.settings.json` (usage) next to `<id>.jsonl` (project and start time).
@@ -22,8 +24,9 @@ pub fn read_sessions(root: &Path) -> std::io::Result<Read> {
         skipped: found.unreadable,
         ..Read::default()
     };
-    for settings in found.files {
-        match session_from_files(&settings) {
+    let parsed = map_ordered_parallel(&found.files, |settings| session_from_files(settings));
+    for item in parsed {
+        match item {
             Some(session) => read.sessions.push(session),
             None => read.skipped += 1,
         }
@@ -69,18 +72,23 @@ pub fn parse_header(reader: impl BufRead) -> Option<(Option<String>, Timestamp)>
     let mut project = None;
     let mut started = None;
     // A line that is not valid UTF-8 or JSON is skipped, not fatal.
-    let _ = for_each_json_line(reader, LineError::Skip, |value| {
-        if value["type"] == "session_start" && project.is_none() {
-            project = value["cwd"].as_str().map(str::to_owned);
-        }
-        if value["type"] == "message"
-            && let Some(time) = value["timestamp"].as_str().and_then(parse_timestamp)
-        {
-            started = Some(time);
-            return ControlFlow::Break(());
-        }
-        ControlFlow::Continue(())
-    });
+    let _ = for_each_matching_json_line(
+        reader,
+        LineError::Skip,
+        &["session_start", "message"],
+        |value| {
+            if value["type"] == "session_start" && project.is_none() {
+                project = value["cwd"].as_str().map(str::to_owned);
+            }
+            if value["type"] == "message"
+                && let Some(time) = value["timestamp"].as_str().and_then(parse_timestamp)
+            {
+                started = Some(time);
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        },
+    );
     started.map(|started| (project, started))
 }
 

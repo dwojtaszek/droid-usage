@@ -15,7 +15,8 @@ use crate::download::Downloads;
 use crate::model::{self, Session, Source};
 use crate::snapshots::Loaded;
 use crate::{
-    agy, codex, cursor, droid, multipliers, opencode, pi, prices, pricing, refresh, report,
+    agy, claude, codex, cursor, droid, grok, multipliers, opencode, pi, prices, pricing, refresh,
+    report,
 };
 
 impl Mode {
@@ -108,6 +109,12 @@ fn read_source(source: Source, home: &Path) -> Result<model::Read, String> {
         Source::Cursor => {
             cursor::read_sessions(&home.join(".cursor/chats")).map_err(|error| error.to_string())
         }
+        Source::Grok => {
+            grok::read_sessions(&home.join(".grok/sessions")).map_err(|error| error.to_string())
+        }
+        Source::Claude => {
+            claude::read_sessions(&home.join(".claude/projects")).map_err(|error| error.to_string())
+        }
     }
 }
 
@@ -130,11 +137,12 @@ where
 {
     let dirs = SnapshotDirs::under(home);
 
+    let (source_reads, refresh_warning, prices_loaded, multipliers_loaded) =
+        load_inputs(home, &dirs, refresh_mode, now);
+
     let mut sessions: Vec<Session> = Vec::new();
-    for source in Source::ALL {
-        if let Some(warning) =
-            model::add_source(source.as_str(), read_source(source, home), &mut sessions)
-        {
+    for (source, result) in Source::ALL.into_iter().zip(source_reads) {
+        if let Some(warning) = model::add_source(source.as_str(), result, &mut sessions) {
             warn(err, warning);
         }
     }
@@ -143,10 +151,7 @@ where
         model::retain_since(&mut sessions, since);
     }
 
-    if let SourceRefresh::Online(download) = refresh_mode
-        && let Some(warning) =
-            refresh::refresh_prices(&dirs.prices, &dirs.multipliers, now, download)
-    {
+    if let Some(warning) = refresh_warning {
         warn(err, warning);
     }
 
@@ -154,14 +159,14 @@ where
         err,
         "price",
         "no price snapshot saved; sessions without a recorded cost are left blank",
-        prices::read(&dirs.prices),
+        prices_loaded,
         prices::PriceBook::is_empty,
     )?;
     let multiplier_book = read_book(
         err,
         "multiplier",
         "no multiplier snapshot saved; Droid sessions are left blank",
-        multipliers::read(&dirs.multipliers),
+        multipliers_loaded,
         multipliers::MultiplierBook::is_empty,
     )?;
     pricing::price_sessions(&mut sessions, &book, &multiplier_book);
@@ -170,6 +175,108 @@ where
     match report::write_report(out, &sessions, colors) {
         Err(error) if error.kind() != ErrorKind::BrokenPipe => Err(error.into()),
         _ => Ok(()),
+    }
+}
+
+type LoadedInputs = (
+    Vec<Result<model::Read, String>>,
+    Option<String>,
+    io::Result<Loaded<prices::PriceBook>>,
+    io::Result<Loaded<multipliers::MultiplierBook>>,
+);
+
+fn join_or_resume<T>(handle: std::thread::ScopedJoinHandle<'_, T>) -> T {
+    match handle.join() {
+        Ok(value) => value,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+fn spawn_source<'scope>(
+    scope: &'scope std::thread::Scope<'scope, '_>,
+    source: Source,
+    home: &'scope Path,
+) -> (
+    Source,
+    Option<std::thread::ScopedJoinHandle<'scope, Result<model::Read, String>>>,
+) {
+    let handle = std::thread::Builder::new()
+        .spawn_scoped(scope, move || read_source(source, home))
+        .ok();
+    (source, handle)
+}
+
+fn finish_source(
+    (source, handle): (
+        Source,
+        Option<std::thread::ScopedJoinHandle<'_, Result<model::Read, String>>>,
+    ),
+    home: &Path,
+) -> Result<model::Read, String> {
+    handle.map_or_else(|| read_source(source, home), join_or_resume)
+}
+
+fn load_books(
+    dirs: &SnapshotDirs,
+) -> (
+    io::Result<Loaded<prices::PriceBook>>,
+    io::Result<Loaded<multipliers::MultiplierBook>>,
+) {
+    std::thread::scope(|scope| {
+        let prices_handle = std::thread::Builder::new()
+            .spawn_scoped(scope, || prices::read(&dirs.prices))
+            .ok();
+        let multipliers_loaded = multipliers::read(&dirs.multipliers);
+        let prices_loaded =
+            prices_handle.map_or_else(|| prices::read(&dirs.prices), join_or_resume);
+        (prices_loaded, multipliers_loaded)
+    })
+}
+
+fn load_inputs<F>(
+    home: &Path,
+    dirs: &SnapshotDirs,
+    refresh_mode: SourceRefresh<F>,
+    now: Timestamp,
+) -> LoadedInputs
+where
+    F: FnOnce() -> Result<Downloads, Box<dyn Error>>,
+{
+    match refresh_mode {
+        SourceRefresh::Offline => std::thread::scope(|scope| {
+            let source_handles = Source::ALL.map(|source| spawn_source(scope, source, home));
+            let prices_handle = std::thread::Builder::new()
+                .spawn_scoped(scope, || prices::read(&dirs.prices))
+                .ok();
+            let multipliers_loaded = multipliers::read(&dirs.multipliers);
+            let source_reads = source_handles
+                .into_iter()
+                .map(|item| finish_source(item, home))
+                .collect();
+            let prices_loaded =
+                prices_handle.map_or_else(|| prices::read(&dirs.prices), join_or_resume);
+            (source_reads, None, prices_loaded, multipliers_loaded)
+        }),
+        SourceRefresh::Online(download) => {
+            // Run `download` on the calling thread so `F` does not need a `Send` bound.
+            let (source_reads, refresh_warning) = std::thread::scope(|scope| {
+                let source_handles = Source::ALL.map(|source| spawn_source(scope, source, home));
+                let warning =
+                    refresh::refresh_prices(&dirs.prices, &dirs.multipliers, now, download);
+                let reads = source_handles
+                    .into_iter()
+                    .map(|item| finish_source(item, home))
+                    .collect();
+                (reads, warning)
+            });
+            let (prices_loaded, multipliers_loaded) = load_books(dirs);
+            (
+                source_reads,
+                refresh_warning,
+                prices_loaded,
+                multipliers_loaded,
+            )
+        }
     }
 }
 
@@ -665,6 +772,125 @@ mod tests {
         assert!(
             report.contains("/work/cursor-app"),
             "report includes cursor project: {report}"
+        );
+    }
+
+    #[test]
+    fn grok_sessions_appear_in_the_report() {
+        let home = ScratchDir::new("app-grok");
+        let dirs = SnapshotDirs::under(&home);
+        apply(
+            &dirs.prices,
+            &dirs.multipliers,
+            at(),
+            SAMPLE_TABLE,
+            SAMPLE_PAGE,
+        )
+        .unwrap();
+
+        let session_dir = home.join(".grok/sessions/%2Fwork%2Fgrok-app/sess-1");
+        fs::create_dir_all(&session_dir).unwrap();
+        fs::write(
+            session_dir.join("summary.json"),
+            r#"{"created_at":"2026-12-13T11:29:19Z","current_model_id":"gpt-5.6-sol","git_root_dir":"/work/grok-app"}"#,
+        )
+        .unwrap();
+
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        run(
+            &home,
+            SourceRefresh::offline(),
+            None,
+            at(),
+            Colors::Off,
+            &mut out,
+            &mut err,
+        )
+        .unwrap();
+        let report = String::from_utf8(out).unwrap();
+        let grok_row = report
+            .lines()
+            .find(|line| line.contains("grok") && !line.contains("/work/grok-app"))
+            .expect("report includes grok source row");
+        assert_eq!(
+            grok_row.split(['│', '┆']).nth(5).map(str::trim),
+            Some("-"),
+            "grok row must show `-` cost instead of 0.00: {grok_row}"
+        );
+        assert!(
+            report.contains("gpt-5.6-sol"),
+            "report includes grok model: {report}"
+        );
+        assert!(
+            report.contains("/work/grok-app"),
+            "report includes grok project: {report}"
+        );
+    }
+
+    #[test]
+    fn claude_sessions_appear_in_the_priced_report() {
+        let home = ScratchDir::new("app-claude");
+        let dirs = SnapshotDirs::under(&home);
+        apply(
+            &dirs.prices,
+            &dirs.multipliers,
+            at(),
+            SAMPLE_TABLE,
+            SAMPLE_PAGE,
+        )
+        .unwrap();
+
+        let project = home.join(".claude/projects/-work-claude-app");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(
+            project.join("sess-1.jsonl"),
+            concat!(
+                r#"{"type":"user","timestamp":"2026-11-15T15:35:49Z","cwd":"/work/claude-app"}"#,
+                "\n",
+                r#"{"type":"assistant","message":{"model":"claude-sonnet-4-5","usage":{"input_tokens":10,"output_tokens":5}}}"#,
+                "\n",
+                r#"{"type":"cost-state","totalCostUSD":1.25}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        run(
+            &home,
+            SourceRefresh::offline(),
+            None,
+            at(),
+            Colors::Off,
+            &mut out,
+            &mut err,
+        )
+        .unwrap();
+        let report = String::from_utf8(out).unwrap();
+        let claude_row = report
+            .lines()
+            .find(|line| {
+                line.contains("claude")
+                    && !line.contains("/work/claude-app")
+                    && !line.contains("claude-sonnet-4-5")
+            })
+            .expect("report includes claude source row");
+        assert_eq!(
+            claude_row.split(['│', '┆']).nth(5).map(str::trim),
+            Some("1.25"),
+            "claude row must show recorded cost: {claude_row}"
+        );
+        assert!(
+            report.contains("claude-sonnet-4-5"),
+            "report includes claude model: {report}"
+        );
+        assert!(
+            report.contains("/work/claude-app"),
+            "report includes claude project: {report}"
+        );
+        assert!(
+            report.contains("1.25"),
+            "report includes recorded claude cost: {report}"
         );
     }
 }

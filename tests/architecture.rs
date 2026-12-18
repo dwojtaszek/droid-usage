@@ -23,6 +23,8 @@ const ALLOWED_DEPS: &[(&str, &[&str])] = &[
     ("codex", &["files", "model"]),
     ("pi", &["files", "model"]),
     ("cursor", &["files", "model"]),
+    ("grok", &["files", "model"]),
+    ("claude", &["files", "model"]),
     // Layer 2b: snapshot-backed books.
     ("prices", &["model", "snapshots"]),
     ("multipliers", &["model", "snapshots"]),
@@ -40,11 +42,13 @@ const ALLOWED_DEPS: &[(&str, &[&str])] = &[
         "app",
         &[
             "agy",
+            "claude",
             "cli",
             "codex",
             "cursor",
             "download",
             "droid",
+            "grok",
             "model",
             "multipliers",
             "opencode",
@@ -309,6 +313,10 @@ fn lint_suppressions_and_determinism_guards_are_not_bypassed() {
                 .lines()
                 .any(|line| line.contains("pub use ") && line.contains("::*")),
             "src/{name}.rs must not use glob pub re-exports"
+        );
+        assert!(
+            !prod.contains("thread::spawn"),
+            "src/{name}.rs must use std::thread::scope instead of unscoped thread::spawn"
         );
     }
 }
