@@ -12,7 +12,7 @@ use jiff::Timestamp;
 use serde_json::{Map, Value, json};
 
 use crate::model::{Tokens, count_f64, format_utc_timestamp, parse_timestamp};
-use crate::snapshots::{Loaded, Refresh, read_book, save_if_changed, snapshot_in_effect};
+use crate::snapshots::{Loaded, Refresh, lookup_in_effect, read_book, save_if_changed};
 
 /// The price table this module reads.
 pub const SOURCE_URL: &str =
@@ -229,20 +229,30 @@ impl PriceBook {
     /// The rate for `model` at time `at`. Uses the snapshot in effect at `at`, or the earliest snapshot when `at` comes before all of them.
     #[must_use]
     pub fn rate_at(&self, model: &str, at: Timestamp) -> Option<Rate> {
-        let entry = snapshot_in_effect(&self.snapshots, at, |item| item.snapshot.fetched)?;
-        entry
-            .snapshot
-            .rates
-            .get(model)
-            .or_else(|| entry.bare_rates.get(model))
-            .copied()
+        lookup_in_effect(
+            &self.snapshots,
+            at,
+            |item| item.snapshot.fetched,
+            |entry| {
+                entry
+                    .snapshot
+                    .rates
+                    .get(model)
+                    .or_else(|| entry.bare_rates.get(model))
+                    .copied()
+            },
+        )
     }
 
     /// The rate under exactly the key `key` at time `at`. Unlike `rate_at`, it never falls back to another provider's key.
     #[must_use]
     pub fn exact_rate_at(&self, key: &str, at: Timestamp) -> Option<Rate> {
-        let entry = snapshot_in_effect(&self.snapshots, at, |item| item.snapshot.fetched)?;
-        entry.snapshot.rates.get(key).copied()
+        lookup_in_effect(
+            &self.snapshots,
+            at,
+            |item| item.snapshot.fetched,
+            |entry| entry.snapshot.rates.get(key).copied(),
+        )
     }
 }
 
@@ -497,6 +507,35 @@ mod tests {
             2.0,
             "a time after the newer snapshot keeps using its rate"
         );
+    }
+
+    #[test]
+    fn rate_at_falls_back_to_neighbor_snapshots_when_model_is_absent() {
+        let book = PriceBook::new(vec![
+            snapshot(10, &[("old", 1.0)]),
+            snapshot(20, &[("new", 2.0)]),
+        ]);
+        assert_eq!(
+            book.rate_at("new", at(15)).unwrap().input,
+            2.0,
+            "a model added in a later snapshot is found for sessions started before that fetch"
+        );
+        assert_eq!(
+            book.exact_rate_at("new", at(15)).unwrap().input,
+            2.0,
+            "exact_rate_at also falls back to the earliest later snapshot containing the key"
+        );
+        assert_eq!(
+            book.rate_at("old", at(25)).unwrap().input,
+            1.0,
+            "a retired model removed from a newer snapshot still resolves from the earlier snapshot"
+        );
+        assert_eq!(
+            book.exact_rate_at("old", at(25)).unwrap().input,
+            1.0,
+            "exact_rate_at also resolves a retired model from the earlier snapshot"
+        );
+        assert_eq!(book.rate_at("missing", at(15)), None);
     }
 
     #[test]
