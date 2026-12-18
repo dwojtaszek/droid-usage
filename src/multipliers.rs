@@ -13,7 +13,7 @@ use jiff::civil::Date;
 use serde_json::{Map, Value, json};
 
 use crate::model::{format_utc_timestamp, parse_timestamp};
-use crate::snapshots::{Loaded, Refresh, read_book, save_if_changed, snapshot_in_effect};
+use crate::snapshots::{Loaded, Refresh, lookup_in_effect, read_book, save_if_changed};
 
 /// The models page this module reads.
 pub const SOURCE_URL: &str = "https://docs.factory.com/models.md";
@@ -269,11 +269,18 @@ impl MultiplierBook {
     /// The multiplier for `model` for a session that started at `at`, from the snapshot in effect at that time. Uses the earliest snapshot when `at` comes before all of them.
     #[must_use]
     pub fn multiplier_at(&self, model: &str, at: Timestamp) -> Option<f64> {
-        let snapshot = snapshot_in_effect(&self.snapshots, at, |snapshot| snapshot.fetched)?;
-        snapshot
-            .models
-            .get(model)
-            .map(|multiplier| multiplier.on(at.to_zoned(jiff::tz::TimeZone::UTC).date()))
+        let day = at.to_zoned(jiff::tz::TimeZone::UTC).date();
+        lookup_in_effect(
+            &self.snapshots,
+            at,
+            |snapshot| snapshot.fetched,
+            |snapshot| {
+                snapshot
+                    .models
+                    .get(model)
+                    .map(|multiplier| multiplier.on(day))
+            },
+        )
     }
 }
 
@@ -707,6 +714,32 @@ mod tests {
             Some(0.6),
             "the changed rate applies after the change time"
         );
+    }
+
+    #[test]
+    fn multiplier_at_falls_back_to_neighbor_snapshots_when_model_is_absent() {
+        let first = parse_page(
+            "| Model | Model ID | Multiplier | Reasoning |\n| --- | --- | --- | --- |\n| Old | `old-m` | 0.5× | `off` |",
+            at(10, 10, 0),
+        )
+        .unwrap();
+        let second = parse_page(
+            "| Model | Model ID | Multiplier | Reasoning |\n| --- | --- | --- | --- |\n| New | `new-m` | 1.5× | `off` |",
+            at(10, 20, 0),
+        )
+        .unwrap();
+        let book = MultiplierBook::new(vec![first, second]);
+        assert_eq!(
+            book.multiplier_at("new-m", at(10, 15, 0)),
+            Some(1.5),
+            "a model added in a later snapshot resolves for sessions started before that fetch"
+        );
+        assert_eq!(
+            book.multiplier_at("old-m", at(10, 25, 0)),
+            Some(0.5),
+            "a retired model removed from a later snapshot resolves from the earlier snapshot"
+        );
+        assert_eq!(book.multiplier_at("missing", at(10, 15, 0)), None);
     }
 
     #[test]

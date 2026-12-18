@@ -159,16 +159,28 @@ pub(crate) fn save_if_changed<S: Send>(
     write_snapshot(dir, fetched, &to_json())
 }
 
-/// The snapshot in effect at `at`: the latest one fetched by then, or the earliest when `at` comes before all of them. `snapshots` must be sorted oldest first.
-pub(crate) fn snapshot_in_effect<S>(
+/// Looks up a value in the snapshot in effect at `at`: first the latest snapshot fetched by `at`, then earlier snapshots (newest first, for retired models), then later snapshots (oldest first, for models used before the next snapshot was fetched). `snapshots` must be sorted oldest first.
+pub(crate) fn lookup_in_effect<'a, S, T>(
+    snapshots: &'a [S],
+    at: Timestamp,
+    fetched: impl Fn(&S) -> Timestamp,
+    mut lookup: impl FnMut(&'a S) -> Option<T>,
+) -> Option<T> {
+    let idx = snapshots.partition_point(|snapshot| fetched(snapshot) <= at);
+    snapshots[..idx]
+        .iter()
+        .rev()
+        .chain(&snapshots[idx..])
+        .find_map(&mut lookup)
+}
+
+#[cfg(test)]
+fn snapshot_in_effect<S>(
     snapshots: &[S],
     at: Timestamp,
     fetched: impl Fn(&S) -> Timestamp,
 ) -> Option<&S> {
-    let idx = snapshots.partition_point(|snapshot| fetched(snapshot) <= at);
-    idx.checked_sub(1)
-        .and_then(|last| snapshots.get(last))
-        .or_else(|| snapshots.first())
+    lookup_in_effect(snapshots, at, fetched, Some)
 }
 
 /// Writes `json` into `dir` as a new snapshot named for `fetched`, creating `dir` first if needed. The snapshot appears in one step, so a crash never leaves a partial `.json` file for readers to parse.
