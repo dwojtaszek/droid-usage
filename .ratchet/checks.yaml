@@ -1,4 +1,5 @@
 ratchet: 1
+
 checks:
   - id: no-verify
     kind: action
