@@ -46,7 +46,7 @@ checks:
 
   - id: tests-fresh
     kind: freshness
-    from: { source: "AGENTS.md", quote: "Run `scripts/dev-test.sh` after each edit." }
+    from: { source: "AGENTS.md", quote: "Run `scripts/dev-test.sh` after edits;" }
     level: enforce
     when: { changed: ["**/*"] }
     require: { commands: ["scripts/dev-test.sh", "scripts/pre-pr-test.sh", "scripts/full-test.sh"], accept_scoped: false }
@@ -99,7 +99,7 @@ checks:
 
   - id: no-deny-warnings-in-source
     kind: artifact
-    from: { source: ".factory/skills/rust-best-practices/SKILL.md", quote: "Never put `#![deny(warnings)]` in source" }
+    from: { source: "Cargo.toml", quote: "warnings = \"deny\"" }
     level: enforce
     scope: { paths: ["**/*.rs"] }
     check: { line: { pattern: "(?m)^\\s*#!\\[deny\\((?:[^)\"']*,)*\\s*warnings\\s*(?:,|\\))" } }
@@ -111,7 +111,7 @@ checks:
 
   - id: no-direct-into-impl
     kind: artifact
-    from: { source: ".factory/skills/rust-best-practices/SKILL.md", quote: "Implement `From` / `TryFrom`, never `Into` / `TryInto` directly" }
+    from: { source: "pack:rust-hygiene", quote: "Implement `From` / `TryFrom`, never `Into` / `TryInto` directly" }
     level: enforce
     scope: { paths: ["**/*.rs"] }
     check: { line: { pattern: "(?m)^\\s*impl(?:<[^;\\n]*>)?\\s+(?:(?:core|std)::convert::)?(?:Into|TryInto)<" } }
@@ -123,7 +123,7 @@ checks:
 
   - id: no-glob-reexport
     kind: artifact
-    from: { source: ".factory/skills/rust-best-practices/SKILL.md", quote: "**Re-export individually** (`pub use foo::{A, B};`), never with a glob." }
+    from: { source: "tests/architecture.rs", quote: "pub use " }
     level: enforce
     scope: { paths: ["**/*.rs"] }
     check: { line: { pattern: "(?m)^\\s*pub(?:\\([^)]+\\))?\\s+use\\s+[^;]*(?:::\\*|\\{[^}]*\\*\\s*\\});" } }
@@ -135,7 +135,7 @@ checks:
 
   - id: no-direct-into-impl-write
     kind: action
-    from: { source: ".factory/skills/rust-best-practices/SKILL.md", quote: "Implement `From` / `TryFrom`, never `Into` / `TryInto` directly" }
+    from: { source: "pack:rust-hygiene", quote: "Implement `From` / `TryFrom`, never `Into` / `TryInto` directly" }
     level: enforce
     match:
       write: ["**/*.rs"]
@@ -148,7 +148,7 @@ checks:
 
   - id: no-catch-unwind
     kind: artifact
-    from: { source: ".factory/skills/rust-best-practices/SKILL.md", quote: "never rely on `catch_unwind` for control flow" }
+    from: { source: "pack:rust-hygiene", quote: "never rely on `catch_unwind` for control flow" }
     level: enforce
     scope: { paths: ["**/*.rs"] }
     check: { line: { pattern: "(?m)^[^/\\n\"]*\\bcatch_unwind\\s*\\(" } }
@@ -160,7 +160,7 @@ checks:
 
   - id: no-public-mutex-guard
     kind: artifact
-    from: { source: ".factory/skills/rust-best-practices/SKILL.md", quote: "never return a `MutexGuard` from a public method." }
+    from: { source: "pack:rust-hygiene", quote: "never return a `MutexGuard` from a public method." }
     level: enforce
     scope: { paths: ["**/*.rs"] }
     check: { line: { pattern: "(?m)^\\s*pub(?:\\([^)]+\\))?\\s+(?:async\\s+)?fn\\s+[^{]*\\)\\s*->\\s*[^){]*\\bMutexGuard\\b[^)]*(?:\\{|\\bwhere\\b|$)" } }
@@ -172,7 +172,7 @@ checks:
 
   - id: no-public-anyhow-error
     kind: artifact
-    from: { source: ".factory/skills/rust-best-practices/SKILL.md", quote: "Never expose `anyhow::Error` in a library's public API." }
+    from: { source: "pack:rust-hygiene", quote: "Never expose `anyhow::Error` in a library's public API." }
     level: enforce
     scope: { paths: ["**/*.rs"] }
     check: { line: { pattern: "(?m)^\\s*pub\\s+(?:async\\s+)?fn\\s+[^{]*\\banyhow::(?:Error|Result)\\b" } }
@@ -184,7 +184,7 @@ checks:
 
   - id: no-unit-error-result
     kind: artifact
-    from: { source: ".factory/skills/rust-best-practices/SKILL.md", quote: "Never use `()`," }
+    from: { source: "pack:rust-hygiene", quote: "Never use `()` as a public Result error type." }
     level: enforce
     scope: { paths: ["**/*.rs"] }
     check: { line: { pattern: "(?m)^\\s*pub\\s+(?:async\\s+)?fn\\s+[^{]*\\bResult<[^,>]+,\\s*\\(\\s*\\)>" } }
@@ -217,3 +217,15 @@ checks:
       - { base: [], added: [prompt.png], expect: fail }
       - { base: [], added: [.factory/skills/record-demo/.venv/bin/python], expect: fail }
       - { base: [], added: [docs/demo.gif], expect: pass }
+
+  - id: no-app-import-in-lib
+    kind: artifact
+    from: { source: "tests/architecture.rs", quote: "LAYER_TABLE" }
+    level: enforce
+    scope: { paths: ["src/**/*.rs"], exclude: ["src/main.rs", "src/app.rs"] }
+    check: { line: { pattern: "(?m)^\\s*(?:(?:pub(?:\\([^)]*\\))?\\s+)?use\\s+(?:crate::(?:app\\b|\\{[^}]*\\bapp\\b)|super::app\\b)|[^/\\n][^\\n]*\\b(?:crate|super)::app::)" } }
+    message: "{{file}}:{{line}} imports or calls `crate::app` / `super::app` (L4 orchestrator). Dependencies must point strictly downward."
+    fix: "Move shared logic to a lower layer (L0-L2) instead of depending on `app` at {{file}}:{{line}}."
+    tests:
+      invalid: ["use crate::app::run;", "pub use crate::app;", "use crate::{model, app::run};", "use crate::{app, model};", "use super::app::Stdout;", "  let x = crate::app::use_color(a, b);"]
+      valid:   ["use crate::model::Session;", "use droid_usage::app;", "// use crate::app::run;", "use crate::append::item;"]

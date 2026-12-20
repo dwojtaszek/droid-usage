@@ -72,7 +72,7 @@ Verified across all source files under `crates/` in `datadog-labs/ephyra`:
 
 ### High-Value Targets in `droid-usage`
 
-`droid-usage` already achieves strong baseline rigor: `#![forbid(unsafe_code)]`, `proptest = "1.12.0"`, two `cargo-fuzz` targets ([`fuzz/fuzz_targets/`](../fuzz/fuzz_targets/)), `cargo-mutants`, Miri, and a `>= 92%` `cargo-llvm-cov` floor ([`docs/testing.md`](testing.md)). However, inspecting the unit `proptest!` blocks reveals a systematic blind spot: **several parsers only fuzz unstructured `text in ".*"` strings**, which overwhelmingly fail on the first syntax check and rarely exercise deeper state transitions or cross-field invariants:
+`droid-usage` already achieves strong baseline rigor: `#![forbid(unsafe_code)]`, `proptest = "1.12.0"`, two `cargo-fuzz` targets ([`fuzz/fuzz_targets/`](../fuzz/fuzz_targets/)), `cargo-mutants`, Miri, and a `>= 92%` `cargo-llvm-cov` floor ([`scripts/full-test.sh`](../scripts/full-test.sh)). However, inspecting the unit `proptest!` blocks reveals a systematic blind spot: **several parsers only fuzz unstructured `text in ".*"` strings**, which overwhelmingly fail on the first syntax check and rarely exercise deeper state transitions or cross-field invariants:
 
 | Module | Current `proptest` / fuzz coverage | High-leverage Ephyra targets (structured generators + invariants) |
 | --- | --- | --- |
@@ -92,7 +92,7 @@ Verified across all source files under `crates/` in `datadog-labs/ephyra`:
 | **Crate-level lints on all targets** | [`Cargo.toml`](../Cargo.toml) denies `warnings`, `unsafe_code = "forbid"`, `missing_docs`, `unused_results`, `as_conversions`, `string_slice`, `cognitive_complexity`, etc.; [`clippy.toml`](../clippy.toml) bans `HashMap`/`HashSet`/`chrono::Local`. [`scripts/dev-test.sh`](../scripts/dev-test.sh) runs `cargo clippy --locked --all-targets --all-features -- -D warnings`. | Proc-macro code expanded by `ephyra-macros` inside `droid-usage` test targets is subject to root lints and `disallowed-types`. Isolating Ephyra in its own crate (like `fuzz/`) avoids relaxing root lints. |
 | **Miri & `cargo-mutants` gates** | [`scripts/full-test.sh`](../scripts/full-test.sh) runs `MIRIFLAGS=-Zmiri-disable-isolation PROPTEST_CASES=8 cargo +nightly miri test --lib ...` and `run_mutants --timeout 180`; [`scripts/pre-pr-test.sh`](../scripts/pre-pr-test.sh) uses `--timeout 60` (max `300s`); [`scripts/common.sh`](../scripts/common.sh) fails the gate on any timeout. | `ephyra` runs `10_000` cases by default (ignoring `PROPTEST_CASES`) and registers a global panic hook + thread-local context. Putting un-gated `#[ephyra::test]`s in `src/` or `tests/` risks Miri slowdowns/incompatibilities and mutant timeouts. |
 | **Clean-tree snapshot gates & CI** | `pre-pr-test.sh` and `full-test.sh` enforce `check_clean_tree`. [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) runs `cargo test --locked -q` without `ephyra-cli`. | Unignored `.ephyra/regressions/`, `*.profraw`, or `target/cov` artifacts inside the repo will fail `check_clean_tree`. |
-| **Toolchain & LLVM compatibility** | Local host runs `rustc 1.100.0` (`LLVM version: 23.1.5`) + `nightly`; `AGENTS.md` forbids network/real-`HOME` access in tests ([`docs/testing.md`](testing.md)). | Exceeds Ephyra's Rust `1.88` MSRV and matches its documented LLVM 23 `(72, 56)` counter layout (not compiled/tested locally yet). Ephyra's core/CLI is 100% offline; `ephyra-datadog` must stay unused. |
+| **Toolchain & LLVM compatibility** | Local host runs `rustc 1.100.0` (`LLVM version: 23.1.5`) + `nightly`; tests stay offline without reading real `HOME` (`AGENTS.md` / `tests/`). | Exceeds Ephyra's Rust `1.88` MSRV and matches its documented LLVM 23 `(72, 56)` counter layout (not compiled/tested locally yet). Ephyra's core/CLI is 100% offline; `ephyra-datadog` must stay unused. |
 
 ---
 
@@ -107,7 +107,7 @@ Mirror the repository's existing [`fuzz/`](../fuzz/) pattern:
    - `EPHYRA_COVERAGE_FILTER=droid_usage RUST_TEST_THREADS=1 ephyra check --dir ephyra-tests`
    - `EPHYRA_COVERAGE_FILTER=droid_usage RUST_TEST_THREADS=1 ephyra test --dir ephyra-tests`
    - `EPHYRA_COVERAGE_FILTER=droid_usage ephyra visualize --dir ephyra-tests`
-3. Whenever Ephyra uncovers a bug or coverage blind spot, distill the minimized reproducer into a **zero-Ephyra** regression test inside `droid-usage` (`src/*.rs` / `tests/*.rs` / `fuzz/seeds/`) per [`docs/testing.md`](testing.md) and raise `MIN_TEST_COUNT` in [`scripts/common.sh`](../scripts/common.sh).
+3. Whenever Ephyra uncovers a bug or coverage blind spot, distill the minimized reproducer into a **zero-Ephyra** regression test inside `droid-usage` (`src/*.rs` / `tests/*.rs` / `fuzz/seeds/`) and raise `MIN_TEST_COUNT` in [`scripts/common.sh`](../scripts/common.sh).
 4. [`scripts/dev-test.sh`](../scripts/dev-test.sh) lists `ephyra-tests/*` beside `fuzz/*` on line 39 so harness edits stay fast and isolated from root `cargo test`; run `cargo fmt --manifest-path ephyra-tests/Cargo.toml --check` and `cargo clippy --manifest-path ephyra-tests/Cargo.toml --locked --all-targets -- -D warnings` directly when editing `ephyra-tests/`. Note also that `ephyra` `0.0.1` uses an unfrozen API and `ephyra-cli` is a local developer prerequisite.
 
 ### Option B: Ephemeral Agentic Campaigns (No Committed Ephyra Dependency)
@@ -125,7 +125,7 @@ Adding `ephyra` directly to root `Cargo.toml` requires: (1) adding `deny.toml` `
 
 ## 4. Verification Scope & Gaps
 
-- **Observed directly in this repository**: `Cargo.toml`, `Cargo.lock`, `clippy.toml`, `deny.toml`, `.github/workflows/ci.yml`, `docs/testing.md`, `scripts/*.sh`, `fuzz/*`, `src/*.rs`, `tests/*.rs`, and `rustc -Vv` (`rustc 1.100.0`, `LLVM version: 23.1.5`).
+- **Observed directly in this repository**: `Cargo.toml`, `Cargo.lock`, `clippy.toml`, `deny.toml`, `.github/workflows/ci.yml`, `docs/testing.md` (since removed), `scripts/*.sh`, `fuzz/*`, `src/*.rs`, `tests/*.rs`, and `rustc -Vv` (`rustc 1.100.0`, `LLVM version: 23.1.5`).
 - **Observed from primary external sources**: `datadog-labs/ephyra` repository files (`3983b2e339ac5f6b843bef62c7fa6a88eba75370`), `crates.io` metadata (`2026-11-25`), Datadog blog (`2026-11-24`), and `arXiv:2611.23282`.
 - **Verified live integration (`ephyra-tests/`)**: Installed `ephyra-cli v0.0.1` via `cargo install --locked ephyra-cli`, scaffolded the standalone consumer crate [`ephyra-tests/`](../ephyra-tests/Cargo.toml) (`Option A`), and verified on `rustc 1.100.0` (`LLVM version: 23.1.5`):
   - `cargo clippy --manifest-path ephyra-tests/Cargo.toml --locked --all-targets -- -D warnings` passed under strict `[lints]` (`missing_docs`, `unsafe_code = "forbid"`, `clippy::pedantic`, `as_conversions`).

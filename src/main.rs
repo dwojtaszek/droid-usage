@@ -2,8 +2,9 @@
 
 use std::env;
 use std::error::Error;
-use std::io;
+use std::io::{self, Write};
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::time::Duration;
 
 use droid_usage::{app, cli, download, multipliers, prices};
@@ -12,11 +13,21 @@ use jiff::Timestamp;
 /// How long each download may take before it is abandoned.
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 
+fn main() -> ExitCode {
+    match run_cli() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            let _ = writeln!(io::stderr().lock(), "{err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 #[expect(
     clippy::disallowed_methods,
     reason = "CLI entry point reads the host environment and wall clock"
 )]
-fn main() -> Result<(), Box<dyn Error>> {
+fn run_cli() -> Result<(), Box<dyn Error>> {
     let args = cli::parse_args(env::args().skip(1))?;
     let mode = args.mode;
     let home = PathBuf::from(env::var_os("HOME").ok_or("HOME is not set")?);

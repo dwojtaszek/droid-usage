@@ -1,0 +1,5 @@
+.git
+target
+ephyra-tests
+fuzz
+.ruff_cache

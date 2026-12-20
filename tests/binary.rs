@@ -94,3 +94,37 @@ fn golden_fixtures_reproduce_the_saved_output_through_the_binary() {
     Assert::new().eq(String::from_utf8(output.stdout).unwrap(), want_report);
     Assert::new().eq(String::from_utf8(output.stderr).unwrap(), want_warnings);
 }
+
+#[test]
+fn cli_errors_use_display_messages_not_rust_debug() {
+    let home = ScratchDir::new("binary-display-err");
+    for (args, expected, forbidden) in [
+        (&["--bogus"][..], "unknown argument --bogus", "Unknown("),
+        (
+            &["--offline", "--since", "bad"][..],
+            "invalid --since value bad",
+            "InvalidSince(",
+        ),
+        (
+            &["--offline", "--since"][..],
+            "--since needs a YYYY-MM-DD date",
+            "MissingSince",
+        ),
+    ] {
+        let output = run_binary(args, &home);
+        assert!(!output.status.success(), "{args:?} must fail");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains(expected),
+            "CLI error for {args:?} missing `{expected}`: {stderr}"
+        );
+        assert!(
+            !stderr.starts_with("Error: "),
+            "CLI error for {args:?} used Debug Termination formatting: {stderr}"
+        );
+        assert!(
+            !stderr.contains(forbidden),
+            "CLI error for {args:?} leaked Rust Debug `{forbidden}`: {stderr}"
+        );
+    }
+}

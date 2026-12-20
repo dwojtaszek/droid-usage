@@ -43,6 +43,7 @@ while IFS= read -r file; do
         tests/golden/*) integration_tests+=(binary) ;;
         tests/common/*) integration_tests+=(binary readers) ;;
         tests/*.rs) integration_tests+=("$(basename "$file" .rs)") ;;
+        README.md) integration_tests+=(architecture) ;;
         *.md | docs/* | evals/* | ephyra-tests/* | fuzz/* | scripts/* | .factory/* | .github/* | LICENSE | .gitignore) ;;
         *) run_all=1 ;;
     esac
@@ -50,6 +51,11 @@ done <<<"$changed"
 
 run_step "shellcheck" shellcheck -x scripts/*.sh
 run_step "python checks" check_python
+if command -v ratchet >/dev/null 2>&1; then
+    run_step "ratchet checks" ratchet test
+elif [[ -x "$HOME/.local/bin/ratchet" ]]; then
+    run_step "ratchet checks" "$HOME/.local/bin/ratchet" test
+fi
 run_step "gate self-test" env DROID_USAGE_GATE_SNAPSHOT=1 scripts/selftest-gates.sh
 
 rust_changes=$((run_all + ${#lib_filters[@]} + ${#integration_tests[@]}))
