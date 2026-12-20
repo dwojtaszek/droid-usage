@@ -127,15 +127,20 @@ fn repo_root() -> PathBuf {
 fn src_modules() -> BTreeMap<String, String> {
     let src_dir = repo_root().join("src");
     let mut modules = BTreeMap::new();
-    for entry in fs::read_dir(&src_dir).expect("src directory must be readable") {
-        let path = entry.expect("src entry must be readable").path();
+    for entry in
+        fs::read_dir(&src_dir).unwrap_or_else(|e| panic!("src directory must be readable: {e}"))
+    {
+        let path = entry
+            .unwrap_or_else(|e| panic!("src entry must be readable: {e}"))
+            .path();
         if path.extension().is_some_and(|ext| ext == "rs") {
             let stem = path
                 .file_stem()
                 .and_then(|s| s.to_str())
-                .expect("src file stem must be UTF-8")
+                .unwrap_or_else(|| panic!("src file stem must be UTF-8"))
                 .to_owned();
-            let text = fs::read_to_string(&path).expect("src file must be readable");
+            let text = fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("src file must be readable: {e}"));
             let _ = modules.insert(stem, text);
         }
     }
@@ -646,18 +651,21 @@ fn lint_suppressions_and_determinism_guards_are_not_bypassed() {
 
 #[test]
 fn agy_model_prefixes_match_golden_anonymizer() {
-    let agy_rs = fs::read_to_string(repo_root().join("src/agy.rs")).expect("read src/agy.rs");
+    let agy_rs = fs::read_to_string(repo_root().join("src/agy.rs"))
+        .unwrap_or_else(|e| panic!("read src/agy.rs: {e}"));
     let anon_py = fs::read_to_string(repo_root().join("tests/golden/anonymize.py"))
-        .expect("read tests/golden/anonymize.py");
+        .unwrap_or_else(|e| panic!("read tests/golden/anonymize.py: {e}"));
 
     let rs_line = agy_rs
         .lines()
         .find(|line| line.contains("const MODEL_PREFIXES"))
-        .expect("MODEL_PREFIXES constant must exist in src/agy.rs");
+        .unwrap_or_else(|| panic!("MODEL_PREFIXES constant must exist in src/agy.rs"));
     let py_line = anon_py
         .lines()
         .find(|line| line.starts_with("AGY_MODEL_PREFIXES"))
-        .expect("AGY_MODEL_PREFIXES constant must exist in tests/golden/anonymize.py");
+        .unwrap_or_else(|| {
+            panic!("AGY_MODEL_PREFIXES constant must exist in tests/golden/anonymize.py")
+        });
 
     let rs_prefixes = extract_quoted_strings(rs_line);
     let py_prefixes = extract_quoted_strings(py_line);
@@ -685,7 +693,8 @@ fn extract_quoted_strings(line: &str) -> Vec<String> {
 #[test]
 fn droid_list_keys_tsv_is_well_formed_and_unique() {
     let path = repo_root().join("src/droid-list-keys.tsv");
-    let text = fs::read_to_string(&path).expect("read src/droid-list-keys.tsv");
+    let text =
+        fs::read_to_string(&path).unwrap_or_else(|e| panic!("read src/droid-list-keys.tsv: {e}"));
     let mut seen = BTreeSet::new();
     for (idx, line) in text.lines().enumerate() {
         let line_no = idx + 1;
@@ -820,8 +829,8 @@ pub fn real_prod() { use crate::after_cfg_test; }
         "parse_cargo_dependencies must handle comments, subtables, and target dependencies"
     );
 
-    let snapshots =
-        fs::read_to_string(repo_root().join("src/snapshots.rs")).expect("read snapshots");
+    let snapshots = fs::read_to_string(repo_root().join("src/snapshots.rs"))
+        .unwrap_or_else(|e| panic!("read snapshots: {e}"));
     let prod = production_code(&snapshots);
     assert!(
         prod.contains("fn write_snapshot"),
