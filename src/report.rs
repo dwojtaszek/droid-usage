@@ -101,9 +101,9 @@ fn weekly_cells(label: &str, totals: &Totals, change: &str) -> Vec<String> {
 }
 
 /// One titled table. `total`, when present, is drawn as a bold last row.
-struct Section {
+struct Section<'a> {
     title: &'static str,
-    header: &'static [&'static str],
+    header: &'a [&'static str],
     /// Columns from this index on hold numbers and are right-aligned.
     numeric_from: usize,
     rows: Vec<Vec<String>>,
@@ -171,7 +171,7 @@ fn shorten(text: &str, max: usize) -> String {
 }
 
 /// Writes a heading, the table, and a blank line.
-fn write_section(out: &mut impl Write, section: Section, colors: Colors) -> io::Result<()> {
+fn write_section(out: &mut impl Write, section: Section<'_>, colors: Colors) -> io::Result<()> {
     let color = colors == Colors::On;
     writeln!(
         out,
@@ -230,6 +230,15 @@ fn write_section(out: &mut impl Write, section: Section, colors: Colors) -> io::
 ///
 /// Returns an error when writing to `out` fails.
 pub fn write_report(out: &mut impl Write, sessions: &[Session], colors: Colors) -> io::Result<()> {
+    write_detailed(out, sessions, sessions, colors)
+}
+
+pub(crate) fn write_detailed(
+    out: &mut impl Write,
+    sessions: &[Session],
+    models: &[Session],
+    colors: Colors,
+) -> io::Result<()> {
     let sources = ranked(group_by(sessions, |s| s.source.to_string()))
         .into_iter()
         .map(|(name, totals)| summary_cells(name, &totals))
@@ -246,39 +255,8 @@ pub fn write_report(out: &mut impl Write, sessions: &[Session], colors: Colors) 
         colors,
     )?;
 
-    let weeks = weekly(sessions);
-    let mut week_rows = Vec::new();
-    for (index, (week, totals)) in weeks.iter().enumerate() {
-        let change = index
-            .checked_sub(1)
-            .and_then(|prev| change_percent(weeks[prev].1.tokens.total(), totals.tokens.total()))
-            .map_or_else(|| "-".to_owned(), |pct| format!("{pct:+.1}%"));
-        week_rows.push(weekly_cells(&week.to_string(), totals, &change));
-    }
     let all = all_totals(sessions);
-    let total = (!weeks.is_empty()).then(|| weekly_cells("total", &all, "-"));
-    write_section(
-        out,
-        Section {
-            title: "Weekly (weeks start Monday, UTC)",
-            header: &[
-                "week",
-                "sessions",
-                "with usage",
-                "input",
-                "output",
-                "cache read",
-                "tokens",
-                "cost usd",
-                "change",
-            ],
-            numeric_from: 1,
-            rows: week_rows,
-            total,
-        },
-        colors,
-    )?;
-
+    write_weeks(out, sessions, colors, &all)?;
     write_section(
         out,
         Section {
@@ -292,7 +270,7 @@ pub fn write_report(out: &mut impl Write, sessions: &[Session], colors: Colors) 
                 "cost per 1M tokens",
             ],
             numeric_from: 1,
-            rows: model_rows(sessions),
+            rows: model_rows(models),
             total: None,
         },
         colors,
@@ -325,6 +303,54 @@ pub fn write_report(out: &mut impl Write, sessions: &[Session], colors: Colors) 
                 .apply_to(note)
         )?;
     }
+    Ok(())
+}
+
+fn write_weeks(
+    out: &mut impl Write,
+    sessions: &[Session],
+    colors: Colors,
+    all: &Totals,
+) -> io::Result<()> {
+    let has_amp = sessions
+        .iter()
+        .any(|s| s.source == crate::model::Source::Amp);
+    let weeks = weekly(sessions);
+    let mut week_rows = Vec::new();
+    for (index, (week, totals)) in weeks.iter().enumerate() {
+        let change = index
+            .checked_sub(1)
+            .and_then(|prev| change_percent(weeks[prev].1.tokens.total(), totals.tokens.total()))
+            .map_or_else(|| "-".to_owned(), |pct| format!("{pct:+.1}%"));
+        week_rows.push(weekly_cells(&week.to_string(), totals, &change));
+    }
+    let total = (!weeks.is_empty()).then(|| weekly_cells("total", all, "-"));
+    write_section(
+        out,
+        Section {
+            title: "Weekly (weeks start Monday, UTC)",
+            header: &[
+                "week",
+                "sessions",
+                "with usage",
+                if has_amp {
+                    "input + Amp total"
+                } else {
+                    "input"
+                },
+                "output",
+                "cache read",
+                "tokens",
+                "cost usd",
+                "change",
+            ],
+            numeric_from: 1,
+            rows: week_rows,
+            total,
+        },
+        colors,
+    )?;
+
     Ok(())
 }
 

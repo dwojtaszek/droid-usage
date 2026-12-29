@@ -33,11 +33,86 @@ pub fn price_sessions(sessions: &mut [Session], prices: &PriceBook, multipliers:
             session.cost_usd = Some(prices::cost_usd(&session.tokens, &rate) * multiplier)
                 .filter(|c| c.is_finite());
         } else if session.cost_usd.is_none()
-            && let Some(rate) = prices.rate_at(model, session.started)
+            && let Some(rate) = prices.rate_at(base_model(model), session.started)
         {
             session.cost_usd =
                 Some(prices::cost_usd(&session.tokens, &rate)).filter(|c| c.is_finite());
         }
+    }
+}
+
+fn base_model(model: &str) -> &str {
+    if let Some((base, "low" | "medium" | "high" | "xhigh")) = model.rsplit_once('-')
+        && matches!(
+            base,
+            "gemini-4-hydrogen" | "gemini-helium" | "gemini-3.8-flash"
+        )
+    {
+        return base;
+    }
+    model
+}
+
+#[derive(Default)]
+pub(crate) struct Coverage {
+    pub recorded: f64,
+    pub estimated: f64,
+    pub free: u64,
+    pub zero: u64,
+    pub unknown: u64,
+}
+
+impl Coverage {
+    pub(crate) fn apply(
+        &mut self,
+        session: &mut Session,
+        parts: Option<Vec<Session>>,
+        prices: &PriceBook,
+        multipliers: &MultiplierBook,
+        models: &mut Vec<Session>,
+    ) {
+        let mut rows = parts.unwrap_or_else(|| vec![session.clone()]);
+        let mut subtotal = None;
+        for row in &mut rows {
+            let recorded = row.cost_usd.is_some();
+            let free = row
+                .model
+                .as_deref()
+                .is_some_and(|m| m.ends_with(":free") || m.ends_with("-free"))
+                && row.cost_usd.unwrap_or_default() == 0.0;
+            if free {
+                row.cost_usd = Some(0.0);
+                self.free = self.free.saturating_add(row.tokens.total());
+            } else {
+                price_sessions(std::slice::from_mut(row), prices, multipliers);
+            }
+            let tokens = row.tokens.total();
+            let Some(cost) = row.cost_usd else {
+                self.unknown = self.unknown.saturating_add(tokens);
+                continue;
+            };
+            if recorded && !free && cost == 0.0 {
+                self.zero = self.zero.saturating_add(tokens);
+            }
+            if recorded {
+                self.recorded += cost;
+            } else {
+                self.estimated += cost;
+            }
+            subtotal = Some(subtotal.unwrap_or_default() + cost);
+        }
+        session.cost_usd = subtotal;
+        // Combine recorded and estimated parts for a single session/model after pricing.
+        rows.sort_by(|a, b| a.model.cmp(&b.model));
+        rows.dedup_by(|next, first| {
+            if first.model != next.model || first.cost_usd.is_some() != next.cost_usd.is_some() {
+                return false;
+            }
+            first.tokens.add(&next.tokens);
+            first.cost_usd = first.cost_usd.zip(next.cost_usd).map(|(a, b)| a + b);
+            true
+        });
+        models.extend(rows);
     }
 }
 
@@ -99,6 +174,32 @@ mod tests {
             },
             cost_usd,
         }
+    }
+
+    #[test]
+    fn mixed_grok_turns_keep_recorded_cost_and_one_model_row() {
+        let day = at(10, 11, 12);
+        let mut read = crate::model::Read::default();
+        let mut parts = crate::model::Parts::default();
+        let mut usage = crate::model::Usage::default();
+        let mut s = session(Source::Grok, Some("m"), day, None);
+        usage.add(None, s.tokens, Some(3.0));
+        usage.add(None, s.tokens, None);
+        s.tokens.input *= 2;
+        read.push_usage(&mut parts, s, usage);
+        let mut coverage = Coverage::default();
+        let mut models = Vec::new();
+        coverage.apply(
+            &mut read.sessions[0],
+            parts.remove(&0),
+            &list_book(day, &[("m", 2e-6)]),
+            &MultiplierBook::default(),
+            &mut models,
+        );
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].tokens.total(), 2_000_000);
+        assert_eq!(read.sessions[0].cost_usd, Some(5.0));
+        assert_eq!((coverage.recorded, coverage.estimated), (3.0, 2.0));
     }
 
     #[test]

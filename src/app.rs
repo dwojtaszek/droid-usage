@@ -15,8 +15,8 @@ use crate::download::Downloads;
 use crate::model::{self, Session, Source};
 use crate::snapshots::Loaded;
 use crate::{
-    agy, claude, codex, cursor, droid, grok, multipliers, opencode, pi, prices, pricing, refresh,
-    report,
+    agy, amp, antigravity, claude, codex, cursor, droid, gemini, grok, hermes, kiro, multipliers,
+    opencode, pi, prices, pricing, refresh, report, roo,
 };
 
 impl Mode {
@@ -89,8 +89,33 @@ pub const fn use_color(stdout: Stdout, no_color: NoColor) -> report::Colors {
     }
 }
 
-fn read_source(source: Source, home: &Path) -> Result<model::Read, String> {
-    match source {
+type SourceRead = Result<(model::Read, model::Parts, Vec<Option<f64>>), String>;
+fn read_source(source: Source, home: &Path) -> SourceRead {
+    let mut credits = Vec::new();
+    let mut parts = model::Parts::default();
+    let result = match source {
+        Source::Amp => amp::read_sessions_with_credits(
+            &home.join(".local/share/droid-usage/amp.json"),
+            &mut credits,
+        )
+        .map_err(|e| e.to_string()),
+        Source::Hermes => {
+            hermes::read_sessions(&home.join(".hermes/state.db")).map_err(|e| e.to_string())
+        }
+        Source::Kiro => {
+            kiro::read_sessions_with_credits(&home.join(".kiro/sessions"), &mut credits)
+                .map_err(|e| e.to_string())
+        }
+        Source::Roo => roo::read_sessions(
+            &home.join(".config/Code/User/globalStorage/rooveterinaryinc.roo-cline/tasks"),
+        )
+        .map_err(|e| e.to_string()),
+        Source::Antigravity => {
+            antigravity::read_sessions_with_parts(&home.join(".gemini/antigravity"), &mut parts)
+                .map_err(|e| e.to_string())
+        }
+        Source::Gemini => gemini::read_sessions_with_parts(&home.join(".gemini/tmp"), &mut parts)
+            .map_err(|e| e.to_string()),
         Source::Droid => {
             droid::read_sessions(&home.join(".factory/sessions")).map_err(|error| error.to_string())
         }
@@ -98,24 +123,25 @@ fn read_source(source: Source, home: &Path) -> Result<model::Read, String> {
             opencode::read_sessions(&home.join(".local/share/opencode/opencode.db"))
                 .map_err(|error| error.to_string())
         }
-        Source::Agy => agy::read_sessions(&home.join(".gemini/antigravity-cli"))
+        Source::Agy => {
+            agy::read_sessions_with_parts(&home.join(".gemini/antigravity-cli"), &mut parts)
+                .map_err(|error| error.to_string())
+        }
+        Source::Codex => codex::read_sessions_with_parts(&home.join(".codex"), &mut parts)
             .map_err(|error| error.to_string()),
-        Source::Codex => {
-            codex::read_sessions(&home.join(".codex")).map_err(|error| error.to_string())
-        }
-        Source::Pi => {
-            pi::read_sessions(&home.join(".pi/agent/sessions")).map_err(|error| error.to_string())
-        }
+        Source::Pi => pi::read_sessions_with_parts(&home.join(".pi/agent/sessions"), &mut parts)
+            .map_err(|error| error.to_string()),
         Source::Cursor => {
             cursor::read_sessions(&home.join(".cursor/chats")).map_err(|error| error.to_string())
         }
-        Source::Grok => {
-            grok::read_sessions(&home.join(".grok/sessions")).map_err(|error| error.to_string())
-        }
+        Source::Grok => grok::read_sessions_with_parts(&home.join(".grok/sessions"), &mut parts)
+            .map_err(|error| error.to_string()),
         Source::Claude => {
-            claude::read_sessions(&home.join(".claude/projects")).map_err(|error| error.to_string())
+            claude::read_sessions_with_parts(&home.join(".claude/projects"), &mut parts)
+                .map_err(|error| error.to_string())
         }
-    }
+    };
+    result.map(|read| (read, parts, credits))
 }
 
 /// Runs the report. The report goes to `out`. Warnings go to `err`. `since`, when present, keeps only the sessions that started on or after that UTC date.
@@ -135,21 +161,49 @@ pub fn run<F>(
 where
     F: FnOnce() -> Result<Downloads, Box<dyn Error>>,
 {
+    run_report(
+        home,
+        refresh_mode,
+        since,
+        now,
+        ReportOptions {
+            colors,
+            show_coverage: false,
+        },
+        out,
+        err,
+    )
+}
+
+/// Output settings for a report.
+#[derive(Clone, Copy, Debug)]
+pub struct ReportOptions {
+    /// Terminal styling.
+    pub colors: report::Colors,
+    /// Show which costs have known rates.
+    pub show_coverage: bool,
+}
+
+/// Run the report with optional per-source pricing coverage.
+///
+/// # Errors
+/// Returns an error when snapshots or output cannot be accessed.
+pub fn run_report<F>(
+    home: &Path,
+    refresh_mode: SourceRefresh<F>,
+    since: Option<Date>,
+    now: Timestamp,
+    options: ReportOptions,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Result<(), Box<dyn Error>>
+where
+    F: FnOnce() -> Result<Downloads, Box<dyn Error>>,
+{
     let dirs = SnapshotDirs::under(home);
 
     let (source_reads, refresh_warning, prices_loaded, multipliers_loaded) =
         load_inputs(home, &dirs, refresh_mode, now);
-
-    let mut sessions: Vec<Session> = Vec::new();
-    for (source, result) in Source::ALL.into_iter().zip(source_reads) {
-        if let Some(warning) = model::add_source(source.as_str(), result, &mut sessions) {
-            warn(err, warning);
-        }
-    }
-
-    if let Some(since) = since {
-        model::retain_since(&mut sessions, since);
-    }
 
     if let Some(warning) = refresh_warning {
         warn(err, warning);
@@ -169,17 +223,104 @@ where
         multipliers_loaded,
         multipliers::MultiplierBook::is_empty,
     )?;
-    pricing::price_sessions(&mut sessions, &book, &multiplier_book);
-
-    // Exit quietly when the output is piped into something that stops reading, like `head`.
-    match report::write_report(out, &sessions, colors) {
+    let mut sessions: Vec<Session> = Vec::new();
+    let mut models = Vec::new();
+    let mut amp_credits = Vec::new();
+    let mut kiro_credits = 0.0;
+    let mut coverage = Vec::new();
+    for (source, result) in Source::ALL.into_iter().zip(source_reads) {
+        let Ok((mut read, mut parts, credits)) = result else {
+            if let Err(e) = result {
+                warn(err, format!("{source}: {e}"));
+            }
+            continue;
+        };
+        let mut row = pricing::Coverage::default();
+        for (index, session) in read.sessions.iter_mut().enumerate() {
+            if since
+                .is_some_and(|date| session.started.to_zoned(jiff::tz::TimeZone::UTC).date() < date)
+            {
+                continue;
+            }
+            let credit = credits.get(index).copied().flatten();
+            if source == Source::Amp {
+                amp_credits.push(credit);
+            } else {
+                kiro_credits += credit.unwrap_or_default();
+            }
+            row.apply(
+                session,
+                parts.remove(&index),
+                &book,
+                &multiplier_book,
+                &mut models,
+            );
+        }
+        if let Some(date) = since {
+            model::retain_since(&mut read.sessions, date);
+        }
+        if !read.sessions.is_empty() {
+            coverage.push((source, row));
+        }
+        if let Some(warning) = model::add_source::<String>(source.as_str(), Ok(read), &mut sessions)
+        {
+            warn(err, warning);
+        }
+    }
+    let result = (|| -> io::Result<()> {
+        report::write_detailed(out, &sessions, &models, options.colors)?;
+        if kiro_credits > 0.0 {
+            writeln!(
+                out,
+                "Kiro metered credits (excluded from USD): {kiro_credits:.4}"
+            )?;
+        }
+        if !amp_credits.is_empty() {
+            let available = amp_credits.iter().flatten().count();
+            let amount = if available == 0 {
+                "unavailable".to_owned()
+            } else {
+                format!("${:.2}", amp_credits.iter().flatten().sum::<f64>())
+            };
+            writeln!(
+                out,
+                "Amp display credits {amount} ({available}/{} threads, excluded from USD). Direct billing may be additional. Dates use last update. Only total tokens are available.",
+                amp_credits.len()
+            )?;
+        }
+        if options.show_coverage {
+            write_coverage(out, coverage)?;
+        }
+        Ok(())
+    })();
+    match result {
         Err(error) if error.kind() != ErrorKind::BrokenPipe => Err(error.into()),
         _ => Ok(()),
     }
 }
 
+fn write_coverage(
+    out: &mut impl Write,
+    coverage: Vec<(Source, pricing::Coverage)>,
+) -> io::Result<()> {
+    if !coverage.is_empty() {
+        writeln!(
+            out,
+            "\nCost coverage (USD; zero means recorded zero, unknown tokens excluded)"
+        )?;
+        for (source, row) in coverage {
+            writeln!(
+                out,
+                "{source}  recorded ${:.2}  estimated ${:.2}  free {} tokens  zero {} tokens  unknown {} tokens",
+                row.recorded, row.estimated, row.free, row.zero, row.unknown
+            )?;
+        }
+    }
+    Ok(())
+}
+
 type LoadedInputs = (
-    Vec<Result<model::Read, String>>,
+    Vec<SourceRead>,
     Option<String>,
     io::Result<Loaded<prices::PriceBook>>,
     io::Result<Loaded<multipliers::MultiplierBook>>,
@@ -198,7 +339,7 @@ fn spawn_source<'scope>(
     home: &'scope Path,
 ) -> (
     Source,
-    Option<std::thread::ScopedJoinHandle<'scope, Result<model::Read, String>>>,
+    Option<std::thread::ScopedJoinHandle<'scope, SourceRead>>,
 ) {
     let handle = std::thread::Builder::new()
         .spawn_scoped(scope, move || read_source(source, home))
@@ -209,10 +350,10 @@ fn spawn_source<'scope>(
 fn finish_source(
     (source, handle): (
         Source,
-        Option<std::thread::ScopedJoinHandle<'_, Result<model::Read, String>>>,
+        Option<std::thread::ScopedJoinHandle<'_, SourceRead>>,
     ),
     home: &Path,
-) -> Result<model::Read, String> {
+) -> SourceRead {
     handle.map_or_else(|| read_source(source, home), join_or_resume)
 }
 

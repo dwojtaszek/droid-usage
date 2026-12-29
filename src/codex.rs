@@ -1,5 +1,6 @@
 //! Reader for Codex CLI rollout logs under `~/.codex`.
 
+use std::collections::BTreeMap;
 use std::io::{self, BufRead};
 use std::ops::ControlFlow;
 use std::path::Path;
@@ -9,7 +10,7 @@ use serde_json::Value;
 use crate::files::{
     LineError, files_with_suffix, for_each_matching_json_line, map_ordered_parallel, open_buffered,
 };
-use crate::model::{Read, Session, Source, Tokens, parse_timestamp};
+use crate::model::{Parts, Read, Session, Source, Tokens, Usage, parse_timestamp};
 
 /// Reads active and archived Codex sessions under the given Codex home directory.
 /// Missing session directories are normal when Codex has not been used.
@@ -18,7 +19,12 @@ use crate::model::{Read, Session, Source, Tokens, parse_timestamp};
 ///
 /// Returns an error when a session directory cannot be searched, except when it is missing.
 pub fn read_sessions(root: &Path) -> io::Result<Read> {
+    read_sessions_with_parts(root, &mut Parts::default())
+}
+
+pub(crate) fn read_sessions_with_parts(root: &Path, details: &mut Parts) -> io::Result<Read> {
     let mut read = Read::default();
+    let mut logs = Vec::new();
     for directory in ["sessions", "archived_sessions"] {
         let found = match files_with_suffix(&root.join(directory), ".jsonl") {
             Ok(found) => found,
@@ -27,14 +33,38 @@ pub fn read_sessions(root: &Path) -> io::Result<Read> {
         };
         read.skipped += found.unreadable;
         let parsed = map_ordered_parallel(&found.files, |path| {
-            open_buffered(path).ok().and_then(parse_transcript)
+            open_buffered(path).ok().and_then(rollout)
         });
         for item in parsed {
             match item {
-                Some(session) => read.sessions.push(session),
+                Some(log) => logs.push(log),
                 None => read.skipped += 1,
             }
         }
+    }
+    let mut by_id = BTreeMap::new();
+    for (index, log) in logs.iter().enumerate() {
+        if let Some(id) = &log.id {
+            let best = by_id.entry(id).or_insert(index);
+            if log.counts.len() > logs[*best].counts.len() {
+                *best = index;
+            }
+        }
+    }
+    for (index, log) in logs.iter().enumerate() {
+        if log
+            .id
+            .as_ref()
+            .is_some_and(|id| by_id.get(id) != Some(&index))
+        {
+            continue;
+        }
+        let parent = log
+            .parent
+            .as_ref()
+            .and_then(|id| by_id.get(id))
+            .and_then(|i| logs.get(*i));
+        log.append(parent, &mut read, details);
     }
     Ok(read)
 }
@@ -43,6 +73,56 @@ pub fn read_sessions(root: &Path) -> io::Result<Read> {
 /// Invalid JSON lines are skipped; an I/O error or missing session timestamp rejects the file.
 #[must_use]
 pub fn parse_transcript(reader: impl BufRead) -> Option<Session> {
+    Some(rollout(reader)?.session)
+}
+
+struct Rollout {
+    id: Option<String>,
+    parent: Option<String>,
+    session: Session,
+    counts: Vec<(Tokens, Option<String>)>,
+}
+
+impl Rollout {
+    fn append(&self, parent: Option<&Self>, read: &mut Read, details: &mut Parts) {
+        // Forks can replay parent counters with new timestamps. Require an exact common prefix.
+        let skip = parent.map_or(0, |p| {
+            self.counts
+                .iter()
+                .zip(&p.counts)
+                .take_while(|(a, b)| a.0 == b.0)
+                .count()
+        });
+        let mut session = self.session.clone();
+        let mut parts = Usage::default();
+        let mut previous = Tokens::default();
+        let mut baseline = Tokens::default();
+        for (i, (total, model)) in self.counts.iter().enumerate() {
+            if i < skip {
+                baseline = *total;
+                previous = *total;
+                continue;
+            }
+            if total.input < previous.input
+                || total.output < previous.output
+                || total.cache_read < previous.cache_read
+                || total.cache_write < previous.cache_write
+            {
+                parts = Usage::default();
+                previous = Tokens::default();
+                baseline = Tokens::default();
+            }
+            parts.add(model.as_deref(), total.difference(&previous), None);
+            previous = *total;
+        }
+        session.tokens = session.tokens.difference(&baseline);
+        read.push_usage(details, session, parts);
+    }
+}
+
+fn rollout(reader: impl BufRead) -> Option<Rollout> {
+    let mut counts = Vec::new();
+    let (mut id, mut parent) = (None, None);
     let (mut started, mut project, mut model) = (None, None, None);
     let mut tokens = Tokens::default();
     let completed = for_each_matching_json_line(
@@ -58,22 +138,29 @@ pub fn parse_transcript(reader: impl BufRead) -> Option<Session> {
             let payload = &value["payload"];
             match value["type"].as_str() {
                 Some("session_meta") if started.is_none() => {
+                    id = payload["id"].as_str().map(str::to_owned);
+                    parent = payload["forked_from_id"].as_str().map(str::to_owned);
                     started = payload["timestamp"].as_str().and_then(parse_timestamp);
                     project = payload["cwd"].as_str().map(str::to_owned);
                 }
                 Some("turn_context") => {
-                    // shortcut: model switches use the latest context, split usage by model if needed.
                     if let Some(name) = payload["model"].as_str() {
                         model = Some(name.to_owned());
                     }
                 }
                 Some("event_msg") if payload["type"] == "token_count" => {
-                    if let Some(usage) = parse_usage(&payload["info"]["total_token_usage"]) {
+                    if let Some(usage) = parse_usage(&payload["info"]["total_token_usage"])
+                        && usage != tokens
+                    {
+                        counts.push((usage, model.clone()));
                         tokens = usage;
                     }
                 }
                 Some("token_usage_record") => {
-                    if let Some(usage) = parse_usage(&payload["thread_token_usage"]) {
+                    if let Some(usage) = parse_usage(&payload["thread_token_usage"])
+                        && usage != tokens
+                    {
+                        counts.push((usage, model.clone()));
                         tokens = usage;
                     }
                 }
@@ -82,13 +169,18 @@ pub fn parse_transcript(reader: impl BufRead) -> Option<Session> {
             ControlFlow::Continue(())
         },
     );
-    completed.then_some(Session {
-        source: Source::Codex,
-        started: started?,
-        project,
-        model,
-        tokens,
-        cost_usd: None,
+    completed.then_some(Rollout {
+        id,
+        parent,
+        counts,
+        session: Session {
+            source: Source::Codex,
+            started: started?,
+            project,
+            model,
+            tokens,
+            cost_usd: None,
+        },
     })
 }
 
@@ -127,6 +219,20 @@ mod tests {
         format!(
             r#"{{"type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":{input},"cached_input_tokens":{cached},"output_tokens":{output},"reasoning_output_tokens":3}},"last_token_usage":{{"input_tokens":999}}}}}}}}"#
         )
+    }
+
+    #[test]
+    fn replayed_counts_are_removed_only_from_forks() {
+        let text = concat!(
+            r#"{"type":"session_meta","payload":{"timestamp":"2026-01-01T00:00:00Z"}}"#,
+            "\n",
+            r#"{"type":"token_usage_record","payload":{"thread_token_usage":{"input_tokens":11,"output_tokens":2}}}"#
+        );
+        let parent = rollout(text.as_bytes()).unwrap();
+        let child=rollout(format!("{text}\n{}",r#"{"type":"token_usage_record","payload":{"thread_token_usage":{"input_tokens":16,"output_tokens":3}}}"#).as_bytes()).unwrap();
+        let mut read = Read::default();
+        child.append(Some(&parent), &mut read, &mut Parts::default());
+        assert_eq!(read.sessions[0].tokens.total(), 6);
     }
 
     #[test]
