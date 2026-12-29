@@ -78,3 +78,52 @@ fn scan_antigravity(reader: impl BufRead, usage: &mut Usage) -> Option<(Timestam
         .flatten()
         .map(|started| (started, tokens))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::ScratchDir;
+
+    #[test]
+    fn reads_transcripts_ignores_unrelated_and_counts_unusable() {
+        let dir = ScratchDir::new("antigravity");
+        assert_eq!(read_sessions(&dir).unwrap().sessions.len(), 0);
+
+        let valid = dir.join("brain/conv1/.system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(valid.parent().unwrap()).unwrap();
+        std::fs::write(
+            &valid,
+            concat!(
+                r#"{"created_at":"2026-01-02T00:00:00Z","model":"m1","input_tokens":10,"output_tokens":5,"cache_read_tokens":2}"#,
+                "
+",
+                r#"{"created_at":"2026-01-01T00:00:00Z","model":"m2","input_tokens":3,"output_tokens":1}"#,
+                "
+",
+            ),
+        )
+        .unwrap();
+
+        let empty = dir.join("brain/conv2/.system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(empty.parent().unwrap()).unwrap();
+        std::fs::write(
+            &empty,
+            "not json
+",
+        )
+        .unwrap();
+
+        let unrelated = dir.join("brain/conv3/other/logs/transcript.jsonl");
+        std::fs::create_dir_all(unrelated.parent().unwrap()).unwrap();
+        std::fs::write(&unrelated, r#"{"created_at":"2026-01-01T00:00:00Z"}"#).unwrap();
+
+        let read = read_sessions(&dir).unwrap();
+        assert_eq!(read.sessions.len(), 1);
+        assert_eq!(read.skipped, 1);
+        assert_eq!(read.sessions[0].tokens.total(), 21);
+        assert_eq!(
+            read.sessions[0].started,
+            parse_timestamp("2026-01-01T00:00:00Z").unwrap()
+        );
+    }
+}

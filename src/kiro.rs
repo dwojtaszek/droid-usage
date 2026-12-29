@@ -76,4 +76,31 @@ mod tests {
         assert_eq!(s.cost_usd, None);
         assert!((credits - 2.5).abs() < f64::EPSILON);
     }
+
+    #[test]
+    fn reads_directory_and_skips_corrupt_sessions() {
+        let dir = crate::testing::ScratchDir::new("kiro");
+        assert_eq!(
+            super::read_sessions(&dir.join("missing"))
+                .unwrap()
+                .sessions
+                .len(),
+            0
+        );
+        let sess = dir.join("s1");
+        std::fs::create_dir_all(&sess).unwrap();
+        std::fs::write(
+            sess.join("a.json"),
+            r#"{"created_at":"2026-01-01T00:00:00Z","cwd":"/p","session_state":{"conversation_metadata":{"user_turn_metadatas":[{"input_token_count":3,"output_token_count":4,"metering_usage":[{"unit":"credit","value":1.5},{"unit":"credit","value":-1.0}]}]}}}"#,
+        )
+        .unwrap();
+        std::fs::write(sess.join("bad.json"), "{").unwrap();
+        let mut credits = Vec::new();
+        let read = super::read_sessions_with_credits(&dir, &mut credits).unwrap();
+        assert_eq!(read.sessions.len(), 1);
+        assert_eq!(read.skipped, 1);
+        assert_eq!(read.sessions[0].tokens.total(), 7);
+        assert_eq!(credits, vec![Some(1.5)]);
+        assert_eq!(super::read_sessions(&dir).unwrap().sessions.len(), 1);
+    }
 }

@@ -128,3 +128,26 @@ fn cli_errors_use_display_messages_not_rust_debug() {
         );
     }
 }
+
+#[test]
+fn coverage_flag_and_sync_amp_offline_guard_work() {
+    let home = ScratchDir::new("bin-coverage-sync");
+    let offline_sync = run_binary(&["--offline", "--sync-amp"], &home);
+    assert!(!offline_sync.status.success());
+    assert!(
+        String::from_utf8(offline_sync.stderr)
+            .unwrap()
+            .contains("--sync-amp requires online mode")
+    );
+
+    let bad_since = run_binary(&["--offline", "--since", "--sync-amp", "2026-01-01"], &home);
+    assert!(!bad_since.status.success());
+    assert!(
+        String::from_utf8(bad_since.stderr)
+            .unwrap()
+            .contains("invalid --since value --sync-amp")
+    );
+
+    let cov = run_binary(&["--offline", "--coverage"], &home);
+    assert!(cov.status.success());
+}

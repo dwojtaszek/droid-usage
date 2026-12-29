@@ -123,4 +123,37 @@ mod tests {
         .unwrap();
         assert_eq!((s.tokens.input, s.tokens.total()), (4, 12));
     }
+
+    #[test]
+    fn reads_and_merges_chat_segments_skipping_unrelated_and_corrupt() {
+        let dir = crate::testing::ScratchDir::new("gemini");
+        assert_eq!(super::read_sessions(&dir).unwrap().sessions.len(), 0);
+
+        let chats = dir.join("proj/chats");
+        std::fs::create_dir_all(&chats).unwrap();
+        std::fs::write(
+            chats.join("a.json"),
+            r#"{"sessionId":"s1","startTime":"2026-01-02T00:00:00Z","messages":[{"id":"m1","model":"g","tokens":{"input":10,"cached":2,"output":3}},{"id":"m1","model":"g","tokens":{"input":10,"cached":2,"output":3}}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            chats.join("b.json"),
+            r#"{"sessionId":"s1","startTime":"2026-01-01T00:00:00Z","messages":[{"id":"m1","model":"g","tokens":{"input":10,"cached":2,"output":3}},{"id":"m2","model":"g","tokens":{"input":5,"cached":0,"output":1}}]}"#,
+        )
+        .unwrap();
+        std::fs::write(chats.join("bad.json"), "{").unwrap();
+
+        let other = dir.join("proj/meta");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("x.json"), "{").unwrap();
+
+        let read = super::read_sessions(&dir).unwrap();
+        assert_eq!(read.sessions.len(), 1);
+        assert_eq!(read.skipped, 1);
+        assert_eq!(read.sessions[0].tokens.total(), 19);
+        assert_eq!(
+            read.sessions[0].started,
+            crate::model::parse_timestamp("2026-01-01T00:00:00Z").unwrap()
+        );
+    }
 }

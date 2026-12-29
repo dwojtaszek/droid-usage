@@ -1034,4 +1034,58 @@ mod tests {
             "report includes recorded claude cost: {report}"
         );
     }
+
+    #[test]
+    fn run_report_prints_coverage_and_credits() {
+        let home = ScratchDir::new("app-coverage-credits");
+        let dirs = SnapshotDirs::under(&home);
+        apply(
+            &dirs.prices,
+            &dirs.multipliers,
+            at(),
+            SAMPLE_TABLE,
+            SAMPLE_PAGE,
+        )
+        .unwrap();
+
+        let kiro_dir = home.join(".kiro/sessions/s1");
+        fs::create_dir_all(&kiro_dir).unwrap();
+        fs::write(
+            kiro_dir.join("a.json"),
+            r#"{"created_at":"2026-11-15T15:00:00Z","session_state":{"conversation_metadata":{"user_turn_metadatas":[{"input_token_count":5,"metering_usage":[{"unit":"credit","value":2.5}]}]}}}"#,
+        )
+        .unwrap();
+
+        let amp_path = home.join(".local/share/droid-usage/amp.json");
+        fs::create_dir_all(amp_path.parent().unwrap()).unwrap();
+        fs::write(
+            &amp_path,
+            r#"{"T-1":{"updated":"2026-11-15T15:00:00Z","tokens":10,"credits":3.25}}"#,
+        )
+        .unwrap();
+
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        run_report(
+            &home,
+            SourceRefresh::offline(),
+            Some(jiff::civil::date(2026, 11, 15)),
+            at(),
+            ReportOptions {
+                colors: Colors::Off,
+                show_coverage: true,
+            },
+            &mut out,
+            &mut err,
+        )
+        .unwrap();
+        let report = String::from_utf8(out).unwrap();
+        assert!(report.contains("Kiro metered credits (excluded from USD): 2.5000"));
+        assert!(report.contains("Amp display credits $3.25 (1/1 threads, excluded from USD)."));
+        assert!(
+            report
+                .contains("Cost coverage (USD; zero means recorded zero, unknown tokens excluded)")
+        );
+        assert!(report.contains("kiro  recorded $0.00"));
+        assert!(report.contains("amp  recorded $0.00"));
+    }
 }

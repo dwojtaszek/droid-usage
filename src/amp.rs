@@ -200,5 +200,40 @@ mod tests {
             super::usage("Usage information is currently unavailable"),
             None
         );
+        assert_eq!(
+            super::usage(
+                "Cost: $-1.00
+Total tokens: 10
+"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn reads_cache_skips_bad_entries_and_errors_on_directory() {
+        let dir = crate::testing::ScratchDir::new("amp-read");
+        assert_eq!(
+            super::read_sessions(&dir.join("missing.json"))
+                .unwrap()
+                .sessions
+                .len(),
+            0
+        );
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(super::read_sessions(&dir).is_err());
+
+        let path = dir.join("amp.json");
+        std::fs::write(
+            &path,
+            r#"{"T-1":{"updated":"2026-01-01T00:00:00Z","tokens":100,"credits":1.5},"T-bad":{"updated":"nope"},"T-neg":{"updated":"2026-01-02T00:00:00Z","tokens":5,"credits":-2.0}}"#,
+        )
+        .unwrap();
+        let mut credits = Vec::new();
+        let read = super::read_sessions_with_credits(&path, &mut credits).unwrap();
+        assert_eq!(read.sessions.len(), 2);
+        assert_eq!(read.skipped, 1);
+        assert_eq!(credits, vec![Some(1.5), None]);
+        assert_eq!(super::read_sessions(&path).unwrap().sessions.len(), 2);
     }
 }

@@ -55,4 +55,30 @@ mod tests {
         assert_eq!(s.tokens.total(), 10);
         assert_eq!(s.cost_usd, Some(0.5));
     }
+
+    #[test]
+    fn reads_directory_and_skips_corrupt_tasks() {
+        let dir = crate::testing::ScratchDir::new("roo");
+        assert_eq!(
+            super::read_sessions(&dir.join("missing"))
+                .unwrap()
+                .sessions
+                .len(),
+            0
+        );
+        let ok = dir.join("t1");
+        std::fs::create_dir_all(&ok).unwrap();
+        std::fs::write(
+            ok.join("history_item.json"),
+            r#"{"ts":1700000000000,"workspace":"/w","tokensIn":1,"tokensOut":2,"totalCost":0.5}"#,
+        )
+        .unwrap();
+        let bad = dir.join("t2");
+        std::fs::create_dir_all(&bad).unwrap();
+        std::fs::write(bad.join("history_item.json"), "{").unwrap();
+        let read = super::read_sessions(&dir).unwrap();
+        assert_eq!(read.sessions.len(), 1);
+        assert_eq!(read.skipped, 1);
+        assert_eq!(read.sessions[0].tokens.total(), 3);
+    }
 }
