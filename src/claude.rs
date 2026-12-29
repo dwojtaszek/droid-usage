@@ -340,6 +340,53 @@ mod tests {
         assert_eq!(session.cost_usd, None);
     }
 
+    #[test]
+    fn read_sessions_with_parts_splits_unpriced_and_keeps_recorded_cost_whole() {
+        let dir = ScratchDir::new("claude-parts");
+        let proj = dir.join("proj");
+        fs::create_dir_all(&proj).unwrap();
+        fs::write(
+            proj.join("unpriced.jsonl"),
+            concat!(
+                r#"{"type":"user","timestamp":"2026-01-01T00:00:00Z"}"#,
+                "
+",
+                r#"{"type":"assistant","message":{"id":"1","model":"m1","usage":{"input_tokens":10,"output_tokens":2}}}"#,
+                "
+",
+                r#"{"type":"assistant","message":{"id":"2","model":"m2","usage":{"input_tokens":20,"output_tokens":3}}}"#,
+                "
+",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            proj.join("priced.jsonl"),
+            concat!(
+                r#"{"type":"user","timestamp":"2026-01-02T00:00:00Z"}"#,
+                "
+",
+                r#"{"type":"assistant","message":{"id":"1","model":"m1","usage":{"input_tokens":10,"output_tokens":2}}}"#,
+                "
+",
+                r#"{"type":"assistant","message":{"id":"2","model":"m2","usage":{"input_tokens":20,"output_tokens":3}}}"#,
+                "
+",
+                r#"{"type":"cost-state","totalCostUSD":1.5}"#,
+                "
+",
+            ),
+        )
+        .unwrap();
+
+        let mut parts = Parts::default();
+        let read = read_sessions_with_parts(&dir, &mut parts).unwrap();
+        assert_eq!(read.sessions.len(), 2);
+        // priced.jsonl sorts before unpriced.jsonl: index 0 has recorded cost (no parts), index 1 has parts.
+        assert!(!parts.contains_key(&0));
+        assert_eq!(parts.get(&1).map(Vec::len), Some(2));
+    }
+
     proptest! {
         #[test]
         fn arbitrary_transcript_text_never_panics(text in ".*") {

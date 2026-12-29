@@ -1055,6 +1055,11 @@ mod tests {
             r#"{"created_at":"2026-11-15T15:00:00Z","session_state":{"conversation_metadata":{"user_turn_metadatas":[{"input_token_count":5,"metering_usage":[{"unit":"credit","value":2.5}]}]}}}"#,
         )
         .unwrap();
+        fs::write(
+            kiro_dir.join("old.json"),
+            r#"{"created_at":"2026-11-10T15:00:00Z","session_state":{"conversation_metadata":{"user_turn_metadatas":[{"input_token_count":5,"metering_usage":[{"unit":"credit","value":99.0}]}]}}}"#,
+        )
+        .unwrap();
 
         let amp_path = home.join(".local/share/droid-usage/amp.json");
         fs::create_dir_all(amp_path.parent().unwrap()).unwrap();

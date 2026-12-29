@@ -445,6 +445,105 @@ mod tests {
         assert_eq!(session.tokens.cache_read, 2);
     }
 
+    #[test]
+    fn duplicate_session_id_keeps_longer_rollout_and_resets_on_counter_drop() {
+        let root = ScratchDir::new("codex-dup-reset");
+        let sessions = root.join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        // Two files with same session id: b.jsonl has more counts than a.jsonl.
+        let meta = r#"{"type":"session_meta","payload":{"id":"dup-1","timestamp":"2026-10-05T15:04:35Z"}}"#;
+        let m1 = r#"{"type":"turn_context","payload":{"model":"m1"}}"#;
+        let m2 = r#"{"type":"turn_context","payload":{"model":"m2"}}"#;
+        fs::write(
+            sessions.join("a.jsonl"),
+            format!(
+                "{meta}
+{m1}
+{}
+",
+                event(10, 0, 5)
+            ),
+        )
+        .unwrap();
+        fs::write(
+            sessions.join("b.jsonl"),
+            format!(
+                "{meta}
+{m1}
+{}
+{m2}
+{}
+{}
+",
+                event(10, 2, 5),
+                event(10, 2, 5),
+                event(3, 1, 2),
+            ),
+        )
+        .unwrap();
+        let mut parts = Parts::default();
+        let read = read_sessions_with_parts(&root, &mut parts).unwrap();
+        assert_eq!(read.sessions.len(), 1);
+        assert_eq!(read.sessions[0].tokens.total(), 5);
+        assert_eq!(read.sessions[0].model.as_deref(), Some("m2"));
+
+        // Direct Rollout::append reset check for each counter field.
+        let base = Session {
+            source: Source::Codex,
+            started: parse_timestamp("2026-10-05T15:04:35Z").unwrap(),
+            project: None,
+            model: Some("m2".to_owned()),
+            tokens: Tokens {
+                input: 10,
+                output: 10,
+                cache_read: 10,
+                cache_write: 10,
+            },
+            cost_usd: None,
+        };
+        for dropped in [
+            Tokens {
+                input: 9,
+                output: 10,
+                cache_read: 10,
+                cache_write: 10,
+            },
+            Tokens {
+                input: 10,
+                output: 9,
+                cache_read: 10,
+                cache_write: 10,
+            },
+            Tokens {
+                input: 10,
+                output: 10,
+                cache_read: 9,
+                cache_write: 10,
+            },
+            Tokens {
+                input: 10,
+                output: 10,
+                cache_read: 10,
+                cache_write: 9,
+            },
+        ] {
+            let r = Rollout {
+                id: None,
+                parent: None,
+                session: base.clone(),
+                counts: vec![
+                    (base.tokens, Some("m1".to_owned())),
+                    (dropped, Some("m2".to_owned())),
+                ],
+            };
+            let mut out = Read::default();
+            let mut p = Parts::default();
+            r.append(None, &mut out, &mut p);
+            assert_eq!(out.sessions[0].model.as_deref(), Some("m2"));
+            assert!(!p.contains_key(&0));
+        }
+    }
+
     proptest! {
         #[test]
         fn parser_never_panics(text in ".*") {
