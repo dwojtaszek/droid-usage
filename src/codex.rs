@@ -487,7 +487,38 @@ mod tests {
         assert_eq!(read.sessions[0].tokens.total(), 5);
         assert_eq!(read.sessions[0].model.as_deref(), Some("m2"));
 
-        // Direct Rollout::append reset check for each counter field.
+        // Equal-length duplicate keeps the first file (a.jsonl -> m1, not b.jsonl -> m2).
+        let eq_root = ScratchDir::new("codex-dup-equal");
+        let eq_sessions = eq_root.join("sessions");
+        fs::create_dir_all(&eq_sessions).unwrap();
+        fs::write(
+            eq_sessions.join("a.jsonl"),
+            format!(
+                "{meta}
+{m1}
+{}
+",
+                event(10, 0, 5)
+            ),
+        )
+        .unwrap();
+        fs::write(
+            eq_sessions.join("b.jsonl"),
+            format!(
+                "{meta}
+{m2}
+{}
+",
+                event(10, 0, 5)
+            ),
+        )
+        .unwrap();
+        let eq_read = read_sessions(&eq_root).unwrap();
+        assert_eq!(eq_read.sessions[0].model.as_deref(), Some("m1"));
+    }
+
+    #[test]
+    fn rollout_append_resets_only_when_a_counter_drops() {
         let base = Session {
             source: Source::Codex,
             started: parse_timestamp("2026-10-05T15:04:35Z").unwrap(),
@@ -541,6 +572,36 @@ mod tests {
             r.append(None, &mut out, &mut p);
             assert_eq!(out.sessions[0].model.as_deref(), Some("m2"));
             assert!(!p.contains_key(&0));
+        }
+
+        // Equal input or equal output across turns must not reset prior model attribution.
+        for grown in [
+            Tokens {
+                input: 10,
+                output: 12,
+                cache_read: 10,
+                cache_write: 10,
+            },
+            Tokens {
+                input: 12,
+                output: 10,
+                cache_read: 10,
+                cache_write: 10,
+            },
+        ] {
+            let r = Rollout {
+                id: None,
+                parent: None,
+                session: base.clone(),
+                counts: vec![
+                    (base.tokens, Some("m1".to_owned())),
+                    (grown, Some("m2".to_owned())),
+                ],
+            };
+            let mut out = Read::default();
+            let mut p = Parts::default();
+            r.append(None, &mut out, &mut p);
+            assert_eq!(p.get(&0).map(Vec::len), Some(2));
         }
     }
 
