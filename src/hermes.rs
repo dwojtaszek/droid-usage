@@ -61,10 +61,11 @@ mod tests {
         let path = root.join("state.db");
         let db = rusqlite::Connection::open(&path).unwrap();
         db.execute_batch("CREATE TABLE sessions(started_at,cwd,model,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,actual_cost_usd);
-        INSERT INTO sessions VALUES (1712345678.25,NULL,'m',1,2,3,4,0.5),(1712345678,NULL,'m',-1,2,0,0,NULL);").unwrap();
+        INSERT INTO sessions VALUES (1712345678.25,NULL,'m',1,2,3,4,0.5),(1712345678,NULL,'m',-1,2,0,0,NULL),(1712345679,NULL,'m',1,0,0,0,-2.0);").unwrap();
         let read = super::read_sessions(&path).unwrap();
         assert_eq!(read.skipped, 1);
         assert_eq!(read.sessions[0].tokens.total(), 10);
         assert_eq!(read.sessions[0].cost_usd, Some(0.5));
+        assert_eq!(read.sessions[1].cost_usd, None);
     }
 }

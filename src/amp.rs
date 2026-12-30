@@ -235,5 +235,25 @@ Total tokens: 10
         assert_eq!(read.skipped, 1);
         assert_eq!(credits, vec![Some(1.5), None]);
         assert_eq!(super::read_sessions(&path).unwrap().sessions.len(), 2);
+
+        // sync grows --limit when rows.len() == limit (100 -> 200).
+        let sync_path = dir.join("grow.json");
+        let calls = std::cell::Cell::new(0usize);
+        super::sync(&sync_path, |args| {
+            assert_eq!(args[1], "list");
+            let n = calls.get();
+            calls.set(n + 1);
+            if n == 0 {
+                assert_eq!(args[5], "100");
+                let list: Vec<_> = (0..100)
+                    .map(|i| serde_json::json!({"id": format!("T-{i}"), "updated": "2026-01-01T00:00:00Z"}))
+                    .collect();
+                return Ok(serde_json::to_string(&list).unwrap());
+            }
+            assert_eq!(args[5], "200");
+            Ok("[]".to_owned())
+        })
+        .unwrap();
+        assert_eq!(calls.get(), 2);
     }
 }

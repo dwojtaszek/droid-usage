@@ -147,9 +147,23 @@ mod tests {
         std::fs::create_dir_all(&other).unwrap();
         std::fs::write(other.join("x.json"), "{").unwrap();
 
-        let read = super::read_sessions(&dir).unwrap();
+        #[cfg(unix)]
+        let locked = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = dir.join("locked");
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000)).unwrap();
+            p
+        };
+        let read = super::read_sessions(&dir);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let read = read.unwrap();
         assert_eq!(read.sessions.len(), 1);
-        assert_eq!(read.skipped, 1);
+        assert_eq!(read.skipped, if cfg!(unix) { 2 } else { 1 });
         assert_eq!(read.sessions[0].tokens.total(), 19);
         assert_eq!(
             read.sessions[0].started,

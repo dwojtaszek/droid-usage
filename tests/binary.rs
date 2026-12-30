@@ -150,4 +150,51 @@ fn coverage_flag_and_sync_amp_offline_guard_work() {
 
     let cov = run_binary(&["--offline", "--coverage"], &home);
     assert!(cov.status.success());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = home.join("fakebin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let amp = bin.join("amp");
+        std::fs::write(
+            &amp,
+            "#!/bin/sh
+echo '[]'
+",
+        )
+        .unwrap();
+        std::fs::set_permissions(&amp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let ok = Command::new(env!("CARGO_BIN_EXE_droid-usage"))
+            .arg("--sync-amp")
+            .env("HOME", &*home)
+            .env("PATH", &bin)
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap();
+        assert!(ok.status.success());
+        assert!(home.join(".local/share/droid-usage/amp.json").is_file());
+
+        std::fs::write(
+            &amp,
+            "#!/bin/sh
+echo 'requests per hour' >&2
+exit 1
+",
+        )
+        .unwrap();
+        let fail = Command::new(env!("CARGO_BIN_EXE_droid-usage"))
+            .arg("--sync-amp")
+            .env("HOME", &*home)
+            .env("PATH", &bin)
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap();
+        assert!(fail.status.success());
+        assert!(
+            String::from_utf8(fail.stderr)
+                .unwrap()
+                .contains("Amp hourly usage limit reached")
+        );
+    }
 }

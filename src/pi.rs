@@ -454,6 +454,89 @@ mod tests {
         assert_eq!(session.tokens.output, 3);
     }
 
+    #[test]
+    fn linked_results_and_residual_child_cost_handle_boundaries() {
+        // 1. linked_results rejects zero parent, mismatched token sum, and mismatched cost; accepts exact match.
+        let mut children = BTreeMap::new();
+        let mut parts = Usage::default();
+        let zero_parent: Value = serde_json::from_str(
+            r#"{"role":"toolResult","usage":{"input":0,"output":0},"details":{"results":[{"usage":{"input":0,"output":0}}]}}"#,
+        )
+        .unwrap();
+        assert!(!linked_results(&zero_parent, &mut children, &mut parts));
+
+        let mismatch_tokens: Value = serde_json::from_str(
+            r#"{"role":"toolResult","usage":{"input":10,"output":0,"cost":{"total":1.0}},"details":{"results":[{"usage":{"input":9,"output":0,"cost":{"total":1.0}}}]}}"#,
+        )
+        .unwrap();
+        assert!(!linked_results(&mismatch_tokens, &mut children, &mut parts));
+
+        let mismatch_cost: Value = serde_json::from_str(
+            r#"{"role":"toolResult","usage":{"input":10,"output":0,"cost":{"total":2.0}},"details":{"results":[{"usage":{"input":10,"output":0,"cost":{"total":1.0}}}]}}"#,
+        )
+        .unwrap();
+        assert!(!linked_results(&mismatch_cost, &mut children, &mut parts));
+
+        let exact: Value = serde_json::from_str(
+            r#"{"role":"toolResult","usage":{"input":10,"output":0,"cost":{"total":2.0}},"details":{"results":[{"model":"p/m:x","sessionFile":"/tmp/c.jsonl","usage":{"input":10,"output":0,"cost":{"total":2.0}}}]}}"#,
+        )
+        .unwrap();
+        assert!(linked_results(&exact, &mut children, &mut parts));
+        assert_eq!(children.len(), 1);
+
+        // 2. Nested child with partial recorded cost keeps (full - covered); full covered cost becomes None.
+        let root = ScratchDir::new("pi-residual");
+        let proj = root.join("proj");
+        let nested_dir = proj.join("sub");
+        fs::create_dir_all(&nested_dir).unwrap();
+        let c1 = nested_dir.join("c1.jsonl");
+        let c2 = nested_dir.join("c2.jsonl");
+        fs::write(
+            &c1,
+            format!(
+                "{}
+{}
+",
+                r#"{"type":"session","timestamp":"2026-10-05T15:00:00Z","parentSession":"p"}"#,
+                r#"{"type":"message","message":{"model":"m","usage":{"input":20,"output":0,"cost":{"total":3.0}}}}"#
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &c2,
+            format!(
+                "{}
+{}
+",
+                r#"{"type":"session","timestamp":"2026-10-05T15:00:00Z","parentSession":"p"}"#,
+                r#"{"type":"message","message":{"model":"m","usage":{"input":20,"output":0,"cost":{"total":2.0}}}}"#
+            ),
+        )
+        .unwrap();
+        fs::write(
+            proj.join("parent.jsonl"),
+            format!(
+                "{HEADER}
+{}
+{}
+",
+                serde_json::json!({"type":"message","message":{"role":"toolResult","usage":{"input":10,"output":0,"cost":{"total":2.0}},"details":{"results":[{"model":"m","sessionFile":c1.to_str().unwrap(),"usage":{"input":10,"output":0,"cost":{"total":2.0}}}]}}}),
+                serde_json::json!({"type":"message","message":{"role":"toolResult","usage":{"input":10,"output":0,"cost":{"total":2.0}},"details":{"results":[{"model":"m","sessionFile":c2.to_str().unwrap(),"usage":{"input":10,"output":0,"cost":{"total":2.0}}}]}}}),
+            ),
+        )
+        .unwrap();
+        let read = read_sessions(&root).unwrap();
+        let costs: Vec<Option<f64>> = read.sessions.iter().map(|s| s.cost_usd).collect();
+        assert!(
+            costs.contains(&Some(1.0)),
+            "partial residual cost is full - covered: {costs:?}"
+        );
+        assert!(
+            costs.contains(&None),
+            "zero residual cost becomes None: {costs:?}"
+        );
+    }
+
     proptest! {
         #[test]
         fn parser_never_panics(text in ".*") {
