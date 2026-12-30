@@ -1,15 +1,16 @@
 //! Reader for Pi sessions under `~/.pi/agent/sessions`.
 
+use std::collections::BTreeMap;
 use std::io::{self, BufRead};
 use std::ops::ControlFlow;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
 use crate::files::{
-    LineError, files_at_depth, for_each_matching_json_line, map_ordered_parallel, open_buffered,
+    LineError, files_with_suffix, for_each_matching_json_line, map_ordered_parallel, open_buffered,
 };
-use crate::model::{Read, Session, Source, Tokens, parse_timestamp};
+use crate::model::{Parts, Read, Session, Source, Tokens, Usage, parse_timestamp};
 
 /// Reads every Pi session under the given sessions directory.
 /// A missing session directory is normal when Pi has not been used.
@@ -18,8 +19,11 @@ use crate::model::{Read, Session, Source, Tokens, parse_timestamp};
 ///
 /// Returns an error when the session directory cannot be searched, except when it is missing.
 pub fn read_sessions(root: &Path) -> io::Result<Read> {
-    // Pi stores sessions at `<root>/<project>/*.jsonl`; deeper folders hold subagent artifacts and child runs already counted in parent tool results.
-    let found = match files_at_depth(root, ".jsonl", 1) {
+    read_sessions_with_parts(root, &mut Parts::default())
+}
+
+pub(crate) fn read_sessions_with_parts(root: &Path, details: &mut Parts) -> io::Result<Read> {
+    let found = match files_with_suffix(root, ".jsonl") {
         Ok(found) => found,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Read::default()),
         Err(error) => return Err(error),
@@ -28,14 +32,46 @@ pub fn read_sessions(root: &Path) -> io::Result<Read> {
         skipped: found.unreadable,
         ..Read::default()
     };
+    let mut covered = BTreeMap::new();
     let parsed = map_ordered_parallel(&found.files, |path| {
-        open_buffered(path).ok().and_then(parse_transcript)
+        let mut children = BTreeMap::new();
+        let mut child = false;
+        let mut usage = Usage::default();
+        let session = open_buffered(path)
+            .ok()
+            .and_then(|reader| scan(reader, &mut children, &mut child, &mut usage));
+        (session, children, child, usage)
     });
-    for item in parsed {
-        match item {
-            Some(session) => read.sessions.push(session),
-            None => read.skipped += 1,
+    let mut candidates = Vec::new();
+    for (path, (session, children, child, usage)) in found.files.into_iter().zip(parsed) {
+        let depth = path
+            .strip_prefix(root)
+            .ok()
+            .map_or(0, |p| p.components().count());
+        if depth != 2 && !(depth > 2 && child) {
+            continue;
         }
+        if let Some(session) = session {
+            covered.extend(children);
+            candidates.push((path, session, usage, depth > 2));
+        } else {
+            read.skipped += 1;
+        }
+    }
+    for (path, mut session, mut usage, nested) in candidates {
+        // Only subtract a result linked to this file. Never open paths supplied by transcripts.
+        if nested && let Some((tokens, cost)) = covered.get(&path) {
+            session.tokens = session.tokens.difference(tokens);
+            if session.tokens.total() == 0 {
+                continue;
+            }
+            usage = Usage::default();
+            session.cost_usd = session.cost_usd.and_then(|full| {
+                let remaining = full - cost.unwrap_or_default();
+                (remaining > 0.0).then_some(remaining)
+            });
+        }
+        read.push_usage(details, session, usage);
     }
     Ok(read)
 }
@@ -44,6 +80,20 @@ pub fn read_sessions(root: &Path) -> io::Result<Read> {
 /// Invalid JSON lines are skipped; an I/O error or missing session timestamp rejects the file.
 #[must_use]
 pub fn parse_transcript(reader: impl BufRead) -> Option<Session> {
+    scan(
+        reader,
+        &mut BTreeMap::new(),
+        &mut false,
+        &mut Usage::default(),
+    )
+}
+
+fn scan(
+    reader: impl BufRead,
+    children: &mut BTreeMap<PathBuf, (Tokens, Option<f64>)>,
+    child: &mut bool,
+    parts: &mut Usage,
+) -> Option<Session> {
     let (mut started, mut project, mut model, mut cost_usd) = (None, None, None, None);
     let mut tokens = Tokens::default();
     let completed = for_each_matching_json_line(
@@ -53,11 +103,11 @@ pub fn parse_transcript(reader: impl BufRead) -> Option<Session> {
         |value| {
             match value["type"].as_str() {
                 Some("session") if started.is_none() => {
+                    *child = value["parentSession"].is_string();
                     started = value["timestamp"].as_str().and_then(parse_timestamp);
                     project = value["cwd"].as_str().map(str::to_owned);
                 }
                 Some("model_change") => {
-                    // shortcut: model switches use the latest model, split usage by model if needed.
                     if let Some(name) = value["modelId"].as_str() {
                         model = Some(name.to_owned());
                     }
@@ -67,13 +117,29 @@ pub fn parse_transcript(reader: impl BufRead) -> Option<Session> {
                     if let Some(name) = message["model"].as_str() {
                         model = Some(name.to_owned());
                     }
-                    add_usage(&message["usage"], &mut tokens, &mut cost_usd);
+                    if linked_results(message, children, parts) {
+                        add_usage(&message["usage"], &mut tokens, &mut cost_usd);
+                        return ControlFlow::Continue(());
+                    }
+                    add_turn(
+                        &message["usage"],
+                        model.as_deref(),
+                        parts,
+                        &mut tokens,
+                        &mut cost_usd,
+                    );
                 }
                 Some("usage" | "compaction" | "branch_summary") => {
                     if let Some(name) = value["model"].as_str() {
                         model = Some(name.to_owned());
                     }
-                    add_usage(&value["usage"], &mut tokens, &mut cost_usd);
+                    add_turn(
+                        &value["usage"],
+                        model.as_deref(),
+                        parts,
+                        &mut tokens,
+                        &mut cost_usd,
+                    );
                 }
                 _ => {}
             }
@@ -91,6 +157,64 @@ pub fn parse_transcript(reader: impl BufRead) -> Option<Session> {
     })
 }
 
+fn linked_results(
+    message: &Value,
+    children: &mut BTreeMap<PathBuf, (Tokens, Option<f64>)>,
+    parts: &mut Usage,
+) -> bool {
+    if message["role"] != "toolResult" {
+        return false;
+    }
+    let Some(results) = message["details"]["results"].as_array() else {
+        return false;
+    };
+    let mut parent = Tokens::default();
+    let mut parent_cost = None;
+    add_usage(&message["usage"], &mut parent, &mut parent_cost);
+    let mut sum = Tokens::default();
+    let mut cost = None;
+    for result in results {
+        add_usage(&result["usage"], &mut sum, &mut cost);
+    }
+    if parent.total() == 0
+        || sum != parent
+        || (parent_cost.unwrap_or_default() - cost.unwrap_or_default()).abs() > 1e-8
+    {
+        return false;
+    }
+    for result in results {
+        let mut used = Tokens::default();
+        let mut charge = None;
+        add_usage(&result["usage"], &mut used, &mut charge);
+        let model = result["model"]
+            .as_str()
+            .and_then(|v| v.rsplit('/').next())
+            .and_then(|v| v.split(':').next());
+        parts.add(model, used, charge);
+        if let Some(file) = result["sessionFile"].as_str() {
+            let (tokens, recorded) = children.entry(PathBuf::from(file)).or_default();
+            add_usage(&result["usage"], tokens, recorded);
+        }
+    }
+    true
+}
+fn add_turn(
+    value: &Value,
+    model: Option<&str>,
+    parts: &mut Usage,
+    tokens: &mut Tokens,
+    cost: &mut Option<f64>,
+) {
+    let mut turn = Tokens::default();
+    let mut recorded = None;
+    add_usage(value, &mut turn, &mut recorded);
+    parts.add(model, turn, recorded);
+    tokens.add(&turn);
+    if let Some(usd) = recorded {
+        *cost = Some(cost.unwrap_or_default() + usd);
+    }
+}
+
 fn add_usage(usage: &Value, tokens: &mut Tokens, cost_usd: &mut Option<f64>) {
     let (Some(input), Some(output)) = (usage["input"].as_u64(), usage["output"].as_u64()) else {
         return;
@@ -103,7 +227,11 @@ fn add_usage(usage: &Value, tokens: &mut Tokens, cost_usd: &mut Option<f64>) {
         cache_write: usage["cacheWrite"].as_u64().unwrap_or(0),
     });
     // Custom providers without configured rates record 0; leave those None for price-table lookup.
-    if let Some(cost) = usage["cost"]["total"].as_f64().filter(|cost| *cost > 0.0) {
+    if let Some(cost) = usage["cost"]["total"]
+        .as_f64()
+        .or_else(|| usage["cost"].as_f64())
+        .filter(|cost| *cost > 0.0)
+    {
         *cost_usd = Some(cost_usd.unwrap_or(0.0) + cost);
     }
 }
@@ -224,6 +352,30 @@ mod tests {
     }
 
     #[test]
+    fn only_deducts_linked_child_usage() {
+        let root = ScratchDir::new("pi-children");
+        let project = root.join("project");
+        let runs = project.join("runs");
+        fs::create_dir_all(&runs).unwrap();
+        let path = runs.join("a.jsonl");
+        let child = concat!(
+            r#"{"type":"session","parentSession":"main","timestamp":"2026-01-01T00:00:00Z"}"#,
+            "\n",
+            r#"{"type":"message","message":{"usage":{"input":5,"output":2}}}"#
+        );
+        fs::write(&path, child).unwrap();
+        fs::write(runs.join("b.jsonl"), child).unwrap();
+        let result = serde_json::json!({"type":"message","message":{"role":"toolResult","usage":{"input":5,"output":2},"details":{"results":[{"sessionFile":path,"usage":{"input":5,"output":2}}]}}});
+        fs::write(project.join("main.jsonl"), format!("{HEADER}{result}")).unwrap();
+        let read = read_sessions(&root).unwrap();
+        assert_eq!(read.sessions.len(), 2);
+        assert_eq!(
+            read.sessions.iter().map(|s| s.tokens.total()).sum::<u64>(),
+            14
+        );
+    }
+
+    #[test]
     fn reads_nested_logs_and_counts_unreadable_files() {
         let root = ScratchDir::new("pi-reader");
         let project = root.join("--work-app--");
@@ -300,6 +452,89 @@ mod tests {
         assert_eq!(session.model.as_deref(), Some("gpt-5.6"));
         assert_eq!(session.tokens.input, 7);
         assert_eq!(session.tokens.output, 3);
+    }
+
+    #[test]
+    fn linked_results_and_residual_child_cost_handle_boundaries() {
+        // 1. linked_results rejects zero parent, mismatched token sum, and mismatched cost; accepts exact match.
+        let mut children = BTreeMap::new();
+        let mut parts = Usage::default();
+        let zero_parent: Value = serde_json::from_str(
+            r#"{"role":"toolResult","usage":{"input":0,"output":0},"details":{"results":[{"usage":{"input":0,"output":0}}]}}"#,
+        )
+        .unwrap();
+        assert!(!linked_results(&zero_parent, &mut children, &mut parts));
+
+        let mismatch_tokens: Value = serde_json::from_str(
+            r#"{"role":"toolResult","usage":{"input":10,"output":0,"cost":{"total":1.0}},"details":{"results":[{"usage":{"input":9,"output":0,"cost":{"total":1.0}}}]}}"#,
+        )
+        .unwrap();
+        assert!(!linked_results(&mismatch_tokens, &mut children, &mut parts));
+
+        let mismatch_cost: Value = serde_json::from_str(
+            r#"{"role":"toolResult","usage":{"input":10,"output":0,"cost":{"total":2.0}},"details":{"results":[{"usage":{"input":10,"output":0,"cost":{"total":1.0}}}]}}"#,
+        )
+        .unwrap();
+        assert!(!linked_results(&mismatch_cost, &mut children, &mut parts));
+
+        let exact: Value = serde_json::from_str(
+            r#"{"role":"toolResult","usage":{"input":10,"output":0,"cost":{"total":2.0}},"details":{"results":[{"model":"p/m:x","sessionFile":"/tmp/c.jsonl","usage":{"input":10,"output":0,"cost":{"total":2.0}}}]}}"#,
+        )
+        .unwrap();
+        assert!(linked_results(&exact, &mut children, &mut parts));
+        assert_eq!(children.len(), 1);
+
+        // 2. Nested child with partial recorded cost keeps (full - covered); full covered cost becomes None.
+        let root = ScratchDir::new("pi-residual");
+        let proj = root.join("proj");
+        let nested_dir = proj.join("sub");
+        fs::create_dir_all(&nested_dir).unwrap();
+        let c1 = nested_dir.join("c1.jsonl");
+        let c2 = nested_dir.join("c2.jsonl");
+        fs::write(
+            &c1,
+            format!(
+                "{}
+{}
+",
+                r#"{"type":"session","timestamp":"2026-10-05T15:00:00Z","parentSession":"p"}"#,
+                r#"{"type":"message","message":{"model":"m","usage":{"input":20,"output":0,"cost":{"total":3.0}}}}"#
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &c2,
+            format!(
+                "{}
+{}
+",
+                r#"{"type":"session","timestamp":"2026-10-05T15:00:00Z","parentSession":"p"}"#,
+                r#"{"type":"message","message":{"model":"m","usage":{"input":20,"output":0,"cost":{"total":2.0}}}}"#
+            ),
+        )
+        .unwrap();
+        fs::write(
+            proj.join("parent.jsonl"),
+            format!(
+                "{HEADER}
+{}
+{}
+",
+                serde_json::json!({"type":"message","message":{"role":"toolResult","usage":{"input":10,"output":0,"cost":{"total":2.0}},"details":{"results":[{"model":"m","sessionFile":c1.to_str().unwrap(),"usage":{"input":10,"output":0,"cost":{"total":2.0}}}]}}}),
+                serde_json::json!({"type":"message","message":{"role":"toolResult","usage":{"input":10,"output":0,"cost":{"total":2.0}},"details":{"results":[{"model":"m","sessionFile":c2.to_str().unwrap(),"usage":{"input":10,"output":0,"cost":{"total":2.0}}}]}}}),
+            ),
+        )
+        .unwrap();
+        let read = read_sessions(&root).unwrap();
+        let costs: Vec<Option<f64>> = read.sessions.iter().map(|s| s.cost_usd).collect();
+        assert!(
+            costs.contains(&Some(1.0)),
+            "partial residual cost is full - covered: {costs:?}"
+        );
+        assert!(
+            costs.contains(&None),
+            "zero residual cost becomes None: {costs:?}"
+        );
     }
 
     proptest! {

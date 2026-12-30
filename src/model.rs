@@ -1,5 +1,6 @@
 //! Types shared by the readers, the prices, and the report.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use jiff::Timestamp;
@@ -24,11 +25,23 @@ pub enum Source {
     Grok,
     /// Claude Code sessions under `~/.claude/projects`.
     Claude,
+    /// Gemini sessions.
+    Gemini,
+    /// Hermes sessions.
+    Hermes,
+    /// Kiro sessions.
+    Kiro,
+    /// Roo sessions.
+    Roo,
+    /// Antigravity sessions.
+    Antigravity,
+    /// Amp sessions.
+    Amp,
 }
 
 impl Source {
     /// Every supported source, in canonical read order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 14] = [
         Self::Droid,
         Self::OpenCode,
         Self::Agy,
@@ -37,6 +50,12 @@ impl Source {
         Self::Cursor,
         Self::Grok,
         Self::Claude,
+        Self::Gemini,
+        Self::Hermes,
+        Self::Kiro,
+        Self::Roo,
+        Self::Antigravity,
+        Self::Amp,
     ];
 
     /// Canonical lowercase name of this source, used in warnings and reports.
@@ -51,6 +70,12 @@ impl Source {
             Self::Cursor => "cursor",
             Self::Grok => "grok",
             Self::Claude => "claude",
+            Self::Gemini => "gemini",
+            Self::Hermes => "hermes",
+            Self::Kiro => "kiro",
+            Self::Roo => "roo",
+            Self::Antigravity => "antigravity",
+            Self::Amp => "amp",
         }
     }
 }
@@ -75,6 +100,15 @@ pub struct Tokens {
 }
 
 impl Tokens {
+    pub(crate) const fn difference(self, prior: &Self) -> Self {
+        Self {
+            input: self.input.saturating_sub(prior.input),
+            output: self.output.saturating_sub(prior.output),
+            cache_read: self.cache_read.saturating_sub(prior.cache_read),
+            cache_write: self.cache_write.saturating_sub(prior.cache_write),
+        }
+    }
+
     /// All four counts added together, stopping at `u64::MAX`.
     #[must_use]
     pub const fn total(&self) -> u64 {
@@ -127,6 +161,52 @@ pub struct Read {
     pub skipped: usize,
     /// Sessions read without a model name because their model lookup failed. They still count, with no model.
     pub models_unreadable: usize,
+}
+
+/// Aggregate turns by model and whether they already have a recorded cost.
+#[derive(Default)]
+pub(crate) struct Usage(BTreeMap<(Option<String>, bool), (Tokens, f64)>);
+
+impl Usage {
+    pub(crate) fn merge(&mut self, other: Self) {
+        for ((model, recorded), (tokens, cost)) in other.0 {
+            self.add(model.as_deref(), tokens, recorded.then_some(cost));
+        }
+    }
+    pub(crate) fn add(&mut self, model: Option<&str>, tokens: Tokens, cost: Option<f64>) {
+        if tokens.total() == 0 && cost.is_none() {
+            return;
+        }
+        let entry = self
+            .0
+            .entry((model.map(str::to_owned), cost.is_some()))
+            .or_default();
+        entry.0.add(&tokens);
+        entry.1 += cost.unwrap_or_default();
+    }
+}
+
+pub(crate) type Parts = BTreeMap<usize, Vec<Session>>;
+
+impl Read {
+    pub(crate) fn push_usage(&mut self, details: &mut Parts, mut session: Session, usage: Usage) {
+        let mut parts = Vec::new();
+        for ((model, recorded), (tokens, cost)) in usage.0 {
+            parts.push(Session {
+                model: model.or_else(|| session.model.clone()),
+                tokens,
+                cost_usd: recorded.then_some(cost),
+                ..session.clone()
+            });
+        }
+        if let Some(first) = parts.first() {
+            session.model.clone_from(&first.model);
+            if parts.len() > 1 {
+                let _ = details.insert(self.sessions.len(), parts);
+            }
+        }
+        self.sessions.push(session);
+    }
 }
 
 /// Adds one source's sessions to `sessions`. Returns a warning when the source could not be read or skipped entries.
@@ -248,6 +328,49 @@ mod tests {
             count_f64(u64::MAX).to_bits(),
             18_446_744_073_709_551_616.0_f64.to_bits()
         );
+    }
+
+    #[test]
+    fn usage_merge_and_push_usage_preserve_models() {
+        let mut a = Usage::default();
+        a.add(
+            Some("m1"),
+            Tokens {
+                input: 10,
+                ..Tokens::default()
+            },
+            None,
+        );
+        let mut b = Usage::default();
+        b.add(
+            Some("m2"),
+            Tokens {
+                input: 20,
+                ..Tokens::default()
+            },
+            Some(1.0),
+        );
+        a.merge(b);
+        let mut read = Read::default();
+        let mut parts = Parts::default();
+        read.push_usage(
+            &mut parts,
+            Session {
+                source: Source::Gemini,
+                started: parse_timestamp("2026-01-01T00:00:00Z").unwrap(),
+                project: None,
+                model: Some("fallback".to_owned()),
+                tokens: Tokens {
+                    input: 30,
+                    ..Tokens::default()
+                },
+                cost_usd: None,
+            },
+            a,
+        );
+        assert_eq!(parts.get(&0).map(Vec::len), Some(2));
+        assert_eq!(parts[&0][0].model.as_deref(), Some("m1"));
+        assert_eq!(parts[&0][1].model.as_deref(), Some("m2"));
     }
 
     #[test]

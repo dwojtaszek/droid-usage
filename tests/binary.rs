@@ -128,3 +128,73 @@ fn cli_errors_use_display_messages_not_rust_debug() {
         );
     }
 }
+
+#[test]
+fn coverage_flag_and_sync_amp_offline_guard_work() {
+    let home = ScratchDir::new("bin-coverage-sync");
+    let offline_sync = run_binary(&["--offline", "--sync-amp"], &home);
+    assert!(!offline_sync.status.success());
+    assert!(
+        String::from_utf8(offline_sync.stderr)
+            .unwrap()
+            .contains("--sync-amp requires online mode")
+    );
+
+    let bad_since = run_binary(&["--offline", "--since", "--sync-amp", "2026-01-01"], &home);
+    assert!(!bad_since.status.success());
+    assert!(
+        String::from_utf8(bad_since.stderr)
+            .unwrap()
+            .contains("invalid --since value --sync-amp")
+    );
+
+    let cov = run_binary(&["--offline", "--coverage"], &home);
+    assert!(cov.status.success());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = home.join("fakebin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let amp = bin.join("amp");
+        std::fs::write(
+            &amp,
+            "#!/bin/sh
+echo '[]'
+",
+        )
+        .unwrap();
+        std::fs::set_permissions(&amp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let ok = Command::new(env!("CARGO_BIN_EXE_droid-usage"))
+            .arg("--sync-amp")
+            .env("HOME", &*home)
+            .env("PATH", &bin)
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap();
+        assert!(ok.status.success());
+        assert!(home.join(".local/share/droid-usage/amp.json").is_file());
+
+        std::fs::write(
+            &amp,
+            "#!/bin/sh
+echo 'requests per hour' >&2
+exit 1
+",
+        )
+        .unwrap();
+        let fail = Command::new(env!("CARGO_BIN_EXE_droid-usage"))
+            .arg("--sync-amp")
+            .env("HOME", &*home)
+            .env("PATH", &bin)
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap();
+        assert!(fail.status.success());
+        assert!(
+            String::from_utf8(fail.stderr)
+                .unwrap()
+                .contains("Amp hourly usage limit reached")
+        );
+    }
+}

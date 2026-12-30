@@ -28,10 +28,19 @@ pub fn read_sessions(db: &Path) -> rusqlite::Result<Read> {
 ///
 /// Returns an error when the query fails, for example when the table is missing.
 pub fn read_from(conn: &Connection) -> rusqlite::Result<Read> {
-    let mut stmt = conn.prepare(
+    let has_reasoning = conn
+        .prepare("SELECT * FROM session_v2 LIMIT 0")?
+        .column_names()
+        .any(|name| name == "tokens_reasoning");
+    let reasoning = if has_reasoning {
+        "tokens_reasoning"
+    } else {
+        "0"
+    };
+    let mut stmt = conn.prepare(&format!(
         "SELECT directory, model, time_created, tokens_input, tokens_output, \
-         tokens_cache_read, tokens_cache_write, cost FROM session_v2",
-    )?;
+         tokens_cache_read, tokens_cache_write, cost, {reasoning} FROM session_v2",
+    ))?;
     let rows = stmt.query_map([], |row| {
         Ok((
             row.get::<_, Option<String>>(0)?,
@@ -39,7 +48,7 @@ pub fn read_from(conn: &Connection) -> rusqlite::Result<Read> {
             row.get::<_, SqlValue>(2)?,
             Tokens {
                 input: count_column(row, 3)?,
-                output: count_column(row, 4)?,
+                output: count_column(row, 4)?.saturating_add(count_column(row, 8)?),
                 cache_read: count_column(row, 5)?,
                 cache_write: count_column(row, 6)?,
             },
@@ -117,6 +126,22 @@ mod tests {
         )
         .unwrap();
         conn
+    }
+
+    #[test]
+    fn separate_reasoning_is_additional_output() {
+        let conn = fixture();
+        conn.execute_batch("ALTER TABLE session_v2 ADD COLUMN tokens_reasoning INTEGER; UPDATE session_v2 SET tokens_reasoning=7;").unwrap();
+        let read = read_from(&conn).unwrap();
+        let expected: i64 = conn
+            .query_row("SELECT tokens_output FROM session_v2 LIMIT 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            read.sessions[0].tokens.output,
+            u64::try_from(expected).unwrap() + 7
+        );
     }
 
     #[test]

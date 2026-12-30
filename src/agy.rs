@@ -8,7 +8,32 @@ use jiff::Timestamp;
 use rusqlite::{Connection, OpenFlags};
 
 use crate::files::{LineError, for_each_matching_json_line, map_ordered_parallel, open_buffered};
-use crate::model::{Read, Session, Source, Tokens, parse_timestamp};
+use crate::model::{Parts, Read, Session, Source, Tokens, Usage, parse_timestamp};
+
+fn scan(reader: impl BufRead, usage: &mut Usage) -> Option<(Timestamp, Tokens)> {
+    let mut started: Option<Timestamp> = None;
+    let mut tokens = Tokens::default();
+    let _ = for_each_matching_json_line(
+        reader,
+        LineError::Skip,
+        &["created_at", "_tokens"],
+        |value| {
+            if let Some(at) = value["created_at"].as_str().and_then(parse_timestamp) {
+                started = Some(started.map_or(at, |first| first.min(at)));
+            }
+            let turn = Tokens {
+                input: value["input_tokens"].as_u64().unwrap_or(0),
+                output: value["output_tokens"].as_u64().unwrap_or(0),
+                cache_read: value["cache_read_tokens"].as_u64().unwrap_or(0),
+                cache_write: 0,
+            };
+            tokens.add(&turn);
+            usage.add(value["model"].as_str(), turn, None);
+            ControlFlow::Continue(())
+        },
+    );
+    started.map(|started| (started, tokens))
+}
 
 /// Model name prefixes to look for inside agy's binary metadata (mirrored as `AGY_MODEL_PREFIXES` in `tests/golden/anonymize.py`).
 // shortcut: model names are found by prefix in a binary blob, so other providers show as unknown and a conversation that used several models reports only the first; upgrade when agy stores the model id as a plain field.
@@ -19,6 +44,7 @@ enum ConversationOutcome {
     Skipped,
     Session {
         session: Session,
+        usage: Usage,
         model_unreadable: bool,
     },
 }
@@ -29,6 +55,10 @@ enum ConversationOutcome {
 ///
 /// Returns an error when the `brain` folder under `root` cannot be read.
 pub fn read_sessions(root: &Path) -> io::Result<Read> {
+    read_sessions_with_parts(root, &mut Parts::default())
+}
+
+pub(crate) fn read_sessions_with_parts(root: &Path, details: &mut Parts) -> io::Result<Read> {
     let mut dirs: Vec<_> = std::fs::read_dir(root.join("brain"))?
         .map(|entry| entry.map(|entry| entry.path()))
         .collect::<io::Result<_>>()?;
@@ -41,12 +71,13 @@ pub fn read_sessions(root: &Path) -> io::Result<Read> {
             ConversationOutcome::Skipped => read.skipped += 1,
             ConversationOutcome::Session {
                 session,
+                usage,
                 model_unreadable,
             } => {
                 if model_unreadable {
                     read.models_unreadable += 1;
                 }
-                read.sessions.push(session);
+                read.push_usage(details, session, usage);
             }
         }
     }
@@ -64,7 +95,8 @@ fn read_conversation(root: &Path, dir: &Path) -> ConversationOutcome {
         Err(err) if err.kind() == ErrorKind::NotFound => return ConversationOutcome::Missing,
         Err(_) => return ConversationOutcome::Skipped,
     };
-    let Some((started, tokens)) = parse_transcript(reader) else {
+    let mut usage = Usage::default();
+    let Some((started, tokens)) = scan(reader, &mut usage) else {
         return ConversationOutcome::Skipped;
     };
     let db = root.join("conversations").join(format!("{id}.db"));
@@ -76,6 +108,7 @@ fn read_conversation(root: &Path, dir: &Path) -> ConversationOutcome {
         (None, true)
     };
     ConversationOutcome::Session {
+        usage,
         session: Session {
             source: Source::Agy,
             started,
@@ -90,26 +123,7 @@ fn read_conversation(root: &Path, dir: &Path) -> ConversationOutcome {
 
 /// Earliest timestamp and summed usage from one transcript. Lines that do not parse are skipped.
 pub fn parse_transcript(reader: impl BufRead) -> Option<(Timestamp, Tokens)> {
-    let mut started: Option<Timestamp> = None;
-    let mut tokens = Tokens::default();
-    let _ = for_each_matching_json_line(
-        reader,
-        LineError::Skip,
-        &["created_at", "_tokens"],
-        |value| {
-            if let Some(at) = value["created_at"].as_str().and_then(parse_timestamp) {
-                started = Some(started.map_or(at, |first| first.min(at)));
-            }
-            tokens.add(&Tokens {
-                input: value["input_tokens"].as_u64().unwrap_or(0),
-                output: value["output_tokens"].as_u64().unwrap_or(0),
-                cache_read: value["cache_read_tokens"].as_u64().unwrap_or(0),
-                cache_write: 0,
-            });
-            ControlFlow::Continue(())
-        },
-    );
-    started.map(|started| (started, tokens))
+    scan(reader, &mut Usage::default())
 }
 
 /// The first model name found in a conversation's metadata. Errors when the database cannot be opened or read.

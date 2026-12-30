@@ -291,7 +291,13 @@ pub(crate) fn list_key(model: &str) -> Option<&'static str> {
         .strip_suffix("-ultrafast")
         .or_else(|| model.strip_suffix("-fast"))
         .unwrap_or(model);
-    list_keys().find(|(id, _)| *id == base).map(|(_, key)| key)
+    match base {
+        "gemini-helium" => Some("gemini/gemini-helium"),
+        "kimi-k2.6" => Some("moonshot/kimi-k2.6"),
+        "claude-opus-5-6" => Some("claude-opus-5-6"),
+        "claude-sonnet-5-6" => Some("claude-sonnet-5-6"),
+        _ => list_keys().find(|(id, _)| *id == base).map(|(_, key)| key),
+    }
 }
 
 /// Reads every snapshot in `dir`, and names the `.json` files it had to skip. A missing folder is an empty book.
@@ -528,6 +534,10 @@ mod tests {
             Some("zai/glm-5.2"),
             "a fast suffix on glm maps to the zai-prefixed list key"
         );
+        assert_eq!(list_key("gemini-helium"), Some("gemini/gemini-helium"));
+        assert_eq!(list_key("kimi-k2.6"), Some("moonshot/kimi-k2.6"));
+        assert_eq!(list_key("claude-opus-5-6"), Some("claude-opus-5-6"));
+        assert_eq!(list_key("claude-sonnet-5-6"), Some("claude-sonnet-5-6"));
         assert_eq!(
             list_key("glm-5.3-flash"),
             Some("zai/glm-5.3-flash"),

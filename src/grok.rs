@@ -14,7 +14,7 @@ use serde_json::Value;
 use crate::files::{
     LineError, files_at_depth, for_each_matching_json_line, map_ordered_parallel, open_buffered,
 };
-use crate::model::{Read, Session, Source, Tokens, count_f64, parse_timestamp};
+use crate::model::{Parts, Read, Session, Source, Tokens, Usage, count_f64, parse_timestamp};
 
 /// xAI reports recorded costs in ticks of `1e-10` USD (`10_000_000_000` ticks = `$1`).
 const USD_PER_TICK: f64 = 1e-10;
@@ -26,6 +26,10 @@ const USD_PER_TICK: f64 = 1e-10;
 ///
 /// Returns an error when `root` exists but cannot be searched.
 pub fn read_sessions(root: &Path) -> io::Result<Read> {
+    read_sessions_with_parts(root, &mut Parts::default())
+}
+
+pub(crate) fn read_sessions_with_parts(root: &Path, details: &mut Parts) -> io::Result<Read> {
     let found = match files_at_depth(root, "summary.json", 2) {
         Ok(found) => found,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Read::default()),
@@ -43,14 +47,15 @@ pub fn read_sessions(root: &Path) -> io::Result<Read> {
     let parsed = map_ordered_parallel(&summary_paths, |path| read_session_dir(path));
     for item in parsed {
         match item {
-            Some(session) => read.sessions.push(session),
+            Some((session, usage)) => read.push_usage(details, session, usage),
             None => read.skipped += 1,
         }
     }
     Ok(read)
 }
 
-fn read_session_dir(summary_path: &Path) -> Option<Session> {
+fn read_session_dir(summary_path: &Path) -> Option<(Session, Usage)> {
+    let mut usage = Usage::default();
     let mut session = fs::read_to_string(summary_path)
         .ok()
         .as_deref()
@@ -58,14 +63,14 @@ fn read_session_dir(summary_path: &Path) -> Option<Session> {
     let updates_path = summary_path.with_file_name("updates.jsonl");
     match open_buffered(&updates_path) {
         Ok(reader) => {
-            let (tokens, cost_usd) = parse_updates(reader)?;
+            let (tokens, cost_usd) = scan(reader, &mut usage)?;
             session.tokens = tokens;
             session.cost_usd = cost_usd;
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(_) => return None,
     }
-    Some(session)
+    Some((session, usage))
 }
 
 /// Parses a Grok Build `summary.json` document into a session.
@@ -102,6 +107,10 @@ pub fn parse_summary(text: &str) -> Option<Session> {
 /// otherwise returns `None` for cost so the price table prices the whole session consistently.
 #[must_use]
 pub fn parse_updates(reader: impl BufRead) -> Option<(Tokens, Option<f64>)> {
+    scan(reader, &mut Usage::default())
+}
+
+fn scan(reader: impl BufRead, parts: &mut Usage) -> Option<(Tokens, Option<f64>)> {
     let mut tokens = Tokens::default();
     let mut cost_sum = 0.0;
     let mut recorded_turns = 0usize;
@@ -129,6 +138,13 @@ pub fn parse_updates(reader: impl BufRead) -> Option<(Tokens, Option<f64>)> {
                 cache_write,
             };
             tokens.add(&turn_tokens);
+            parts.add(
+                update["modelId"].as_str(),
+                turn_tokens,
+                usage["costUsdTicks"]
+                    .as_u64()
+                    .map(|ticks| count_f64(ticks) * USD_PER_TICK),
+            );
             if let Some(ticks) = usage["costUsdTicks"].as_u64() {
                 cost_sum += count_f64(ticks) * USD_PER_TICK;
                 recorded_turns += 1;

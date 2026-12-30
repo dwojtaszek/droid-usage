@@ -11,8 +11,10 @@ use std::path::Path;
 use jiff::Timestamp;
 use serde_json::Value;
 
-use crate::files::{LineError, files_at_depth, for_each_matching_json_line, map_ordered_parallel};
-use crate::model::{Read, Session, Source, Tokens, parse_timestamp};
+use crate::files::{
+    LineError, files_with_suffix, for_each_matching_json_line, map_ordered_parallel,
+};
+use crate::model::{Parts, Read, Session, Source, Tokens, Usage, parse_timestamp};
 
 /// Reads every Claude Code session under `root` (`~/.claude/projects`).
 /// A missing projects directory is normal when Claude Code has not been used.
@@ -21,7 +23,11 @@ use crate::model::{Read, Session, Source, Tokens, parse_timestamp};
 ///
 /// Returns an error when `root` exists but cannot be searched.
 pub fn read_sessions(root: &Path) -> io::Result<Read> {
-    let found = match files_at_depth(root, ".jsonl", 1) {
+    read_sessions_with_parts(root, &mut Parts::default())
+}
+
+pub(crate) fn read_sessions_with_parts(root: &Path, details: &mut Parts) -> io::Result<Read> {
+    let found = match files_with_suffix(root, ".jsonl") {
         Ok(found) => found,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Read::default()),
         Err(error) => return Err(error),
@@ -31,13 +37,18 @@ pub fn read_sessions(root: &Path) -> io::Result<Read> {
         ..Read::default()
     };
     let parsed = map_ordered_parallel(&found.files, |path| {
+        let mut usage = Usage::default();
         File::open(path)
             .ok()
-            .and_then(|file| parse_transcript(BufReader::new(file)))
+            .and_then(|file| scan(BufReader::new(file), &mut usage))
+            .map(|s| (s, usage))
     });
     for item in parsed {
         match item {
-            Some(session) => read.sessions.push(session),
+            Some((session, usage)) if session.cost_usd.is_none() => {
+                read.push_usage(details, session, usage);
+            }
+            Some((session, _)) => read.sessions.push(session),
             None => read.skipped += 1,
         }
     }
@@ -50,9 +61,13 @@ pub fn read_sessions(root: &Path) -> io::Result<Read> {
 /// Invalid JSON lines are skipped; an I/O error or missing session timestamp rejects the file.
 #[must_use]
 pub fn parse_transcript(reader: impl BufRead) -> Option<Session> {
+    scan(reader, &mut Usage::default())
+}
+
+fn scan(reader: impl BufRead, parts: &mut Usage) -> Option<Session> {
     let (mut started, mut project, mut model, mut cost_usd) = (None, None, None, None);
     let mut tokens = Tokens::default();
-    let mut by_message_id: BTreeMap<String, Tokens> = BTreeMap::new();
+    let mut by_message_id: BTreeMap<String, (Tokens, Option<String>)> = BTreeMap::new();
     let completed = for_each_matching_json_line(
         reader,
         LineError::Abort,
@@ -74,6 +89,7 @@ pub fn parse_transcript(reader: impl BufRead) -> Option<Session> {
                         &mut model,
                         &mut tokens,
                         &mut by_message_id,
+                        parts,
                     );
                 }
                 Some("cost-state") => {
@@ -89,7 +105,8 @@ pub fn parse_transcript(reader: impl BufRead) -> Option<Session> {
             ControlFlow::Continue(())
         },
     );
-    for usage in by_message_id.values() {
+    for (usage, name) in by_message_id.values() {
+        parts.add(name.as_deref(), *usage, None);
         tokens.add(usage);
     }
     completed.then_some(Session {
@@ -117,21 +134,22 @@ fn record_assistant(
     message: &Value,
     model: &mut Option<String>,
     tokens: &mut Tokens,
-    by_message_id: &mut BTreeMap<String, Tokens>,
+    by_message_id: &mut BTreeMap<String, (Tokens, Option<String>)>,
+    parts: &mut Usage,
 ) {
     if let Some(name) = message["model"]
         .as_str()
         .filter(|name| !name.is_empty() && *name != "<synthetic>")
     {
-        // shortcut: model switches use the latest model, split usage by model if needed.
         *model = Some(name.to_owned());
     }
     let Some(usage) = parse_usage(&message["usage"]) else {
         return;
     };
     if let Some(id) = message["id"].as_str().filter(|id| !id.is_empty()) {
-        let _ = by_message_id.insert(id.to_owned(), usage);
+        let _ = by_message_id.insert(id.to_owned(), (usage, model.clone()));
     } else {
+        parts.add(model.as_deref(), usage, None);
         tokens.add(&usage);
     }
 }
@@ -320,6 +338,53 @@ mod tests {
             }
         );
         assert_eq!(session.cost_usd, None);
+    }
+
+    #[test]
+    fn read_sessions_with_parts_splits_unpriced_and_keeps_recorded_cost_whole() {
+        let dir = ScratchDir::new("claude-parts");
+        let proj = dir.join("proj");
+        fs::create_dir_all(&proj).unwrap();
+        fs::write(
+            proj.join("unpriced.jsonl"),
+            concat!(
+                r#"{"type":"user","timestamp":"2026-01-01T00:00:00Z"}"#,
+                "
+",
+                r#"{"type":"assistant","message":{"id":"1","model":"m1","usage":{"input_tokens":10,"output_tokens":2}}}"#,
+                "
+",
+                r#"{"type":"assistant","message":{"id":"2","model":"m2","usage":{"input_tokens":20,"output_tokens":3}}}"#,
+                "
+",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            proj.join("priced.jsonl"),
+            concat!(
+                r#"{"type":"user","timestamp":"2026-01-02T00:00:00Z"}"#,
+                "
+",
+                r#"{"type":"assistant","message":{"id":"1","model":"m1","usage":{"input_tokens":10,"output_tokens":2}}}"#,
+                "
+",
+                r#"{"type":"assistant","message":{"id":"2","model":"m2","usage":{"input_tokens":20,"output_tokens":3}}}"#,
+                "
+",
+                r#"{"type":"cost-state","totalCostUSD":1.5}"#,
+                "
+",
+            ),
+        )
+        .unwrap();
+
+        let mut parts = Parts::default();
+        let read = read_sessions_with_parts(&dir, &mut parts).unwrap();
+        assert_eq!(read.sessions.len(), 2);
+        // priced.jsonl sorts before unpriced.jsonl: index 0 has recorded cost (no parts), index 1 has parts.
+        assert!(!parts.contains_key(&0));
+        assert_eq!(parts.get(&1).map(Vec::len), Some(2));
     }
 
     proptest! {
