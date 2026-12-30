@@ -200,6 +200,28 @@ mod tests {
         assert_eq!(models[0].tokens.total(), 2_000_000);
         assert_eq!(read.sessions[0].cost_usd, Some(5.0));
         assert_eq!((coverage.recorded, coverage.estimated), (3.0, 2.0));
+
+        let mut cov2 = Coverage::default();
+        let mut models2 = Vec::new();
+        for (name, recorded_cost) in [
+            ("x:free", None),
+            ("y-free", Some(0.0)),
+            ("z:free", Some(1.0)),
+            ("paid-zero", Some(0.0)),
+        ] {
+            let mut s2 = session(Source::OpenCode, Some(name), day, recorded_cost);
+            cov2.apply(
+                &mut s2,
+                None,
+                &list_book(day, &[("paid-zero", 1.0)]),
+                &MultiplierBook::default(),
+                &mut models2,
+            );
+        }
+        assert_eq!(cov2.free, 2_000_000);
+        assert_eq!(cov2.zero, 1_000_000);
+        assert_eq!(cov2.recorded, 1.0);
+        assert_eq!(models2.len(), 4);
     }
 
     #[test]

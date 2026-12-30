@@ -54,6 +54,10 @@ mod tests {
         let s=super::parse(br#"{"ts":1700000000000,"tokensIn":1,"tokensOut":2,"cacheReads":3,"cacheWrites":4,"totalCost":0.5}"#).unwrap();
         assert_eq!(s.tokens.total(), 10);
         assert_eq!(s.cost_usd, Some(0.5));
+        let neg =
+            super::parse(br#"{"ts":1700000000000,"tokensIn":1,"tokensOut":2,"totalCost":-1.0}"#)
+                .unwrap();
+        assert_eq!(neg.cost_usd, None);
     }
 
     #[test]

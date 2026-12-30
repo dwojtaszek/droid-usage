@@ -331,6 +331,49 @@ mod tests {
     }
 
     #[test]
+    fn usage_merge_and_push_usage_preserve_models() {
+        let mut a = Usage::default();
+        a.add(
+            Some("m1"),
+            Tokens {
+                input: 10,
+                ..Tokens::default()
+            },
+            None,
+        );
+        let mut b = Usage::default();
+        b.add(
+            Some("m2"),
+            Tokens {
+                input: 20,
+                ..Tokens::default()
+            },
+            Some(1.0),
+        );
+        a.merge(b);
+        let mut read = Read::default();
+        let mut parts = Parts::default();
+        read.push_usage(
+            &mut parts,
+            Session {
+                source: Source::Gemini,
+                started: parse_timestamp("2026-01-01T00:00:00Z").unwrap(),
+                project: None,
+                model: Some("fallback".to_owned()),
+                tokens: Tokens {
+                    input: 30,
+                    ..Tokens::default()
+                },
+                cost_usd: None,
+            },
+            a,
+        );
+        assert_eq!(parts.get(&0).map(Vec::len), Some(2));
+        assert_eq!(parts[&0][0].model.as_deref(), Some("m1"));
+        assert_eq!(parts[&0][1].model.as_deref(), Some("m2"));
+    }
+
+    #[test]
     fn tokens_total_and_add() {
         let mut tokens = Tokens {
             input: 1,

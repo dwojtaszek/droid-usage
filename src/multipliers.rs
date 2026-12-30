@@ -534,6 +534,10 @@ mod tests {
             Some("zai/glm-5.2"),
             "a fast suffix on glm maps to the zai-prefixed list key"
         );
+        assert_eq!(list_key("gemini-helium"), Some("gemini/gemini-helium"));
+        assert_eq!(list_key("kimi-k2.6"), Some("moonshot/kimi-k2.6"));
+        assert_eq!(list_key("claude-opus-5-6"), Some("claude-opus-5-6"));
+        assert_eq!(list_key("claude-sonnet-5-6"), Some("claude-sonnet-5-6"));
         assert_eq!(
             list_key("glm-5.3-flash"),
             Some("zai/glm-5.3-flash"),
