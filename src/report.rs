@@ -64,10 +64,14 @@ fn model_rows(sessions: &[Session]) -> Vec<Vec<String>> {
         .collect()
 }
 
-/// Normalizes a project path by stripping trailing slashes while keeping `"/"` intact.
+/// Normalizes a project path by stripping trailing slashes while keeping `"/"` and `""` intact.
 fn normalize_project(project: &str) -> &str {
     let trimmed = project.trim_end_matches('/');
-    if trimmed.is_empty() { "/" } else { trimmed }
+    if trimmed.is_empty() && !project.is_empty() {
+        "/"
+    } else {
+        trimmed
+    }
 }
 
 /// Rows for the Top projects table: the busiest projects, at most `TOP_PROJECTS` of them.
@@ -614,6 +618,7 @@ mod tests {
         assert_eq!(rows[0][3], "30");
         assert_eq!(rows[1][0], "/");
         assert_eq!(rows[1][1], "1");
+        assert_eq!(normalize_project(""), "");
     }
 
     #[test]
