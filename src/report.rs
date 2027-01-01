@@ -63,12 +63,35 @@ fn model_family(model: &str) -> String {
     }
 }
 
-/// Rows for the Models table: sessions grouped by model family prefix, plus the cost per million tokens.
+/// Rows for the Models table: one row per exact model, sorted by family prefix, then session count descending, then model name.
 fn model_rows(sessions: &[Session]) -> Vec<Vec<String>> {
-    ranked(group_by(sessions, |s| s.model.as_deref().map(model_family)))
+    let mut rows: Vec<(Option<String>, Totals)> = group_by(sessions, |s| s.model.clone())
         .into_iter()
+        .collect();
+    rows.sort_by(|a, b| {
+        let fam_a = a.0.as_deref().map(model_family);
+        let fam_b = b.0.as_deref().map(model_family);
+        fam_a
+            .cmp(&fam_b)
+            .then_with(|| b.1.sessions.cmp(&a.1.sessions))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    rows.into_iter()
         .map(|(model, totals)| {
             let label = model.unwrap_or_else(|| "(unknown)".to_owned());
+            let mut cells = summary_cells(label, &totals);
+            cells.push(per_million(&totals));
+            cells
+        })
+        .collect()
+}
+
+/// Rows for the Model families table: sessions grouped by lowercase prefix, plus cost per million tokens.
+fn model_family_rows(sessions: &[Session]) -> Vec<Vec<String>> {
+    ranked(group_by(sessions, |s| s.model.as_deref().map(model_family)))
+        .into_iter()
+        .map(|(family, totals)| {
+            let label = family.unwrap_or_else(|| "(unknown)".to_owned());
             let mut cells = summary_cells(label, &totals);
             cells.push(per_million(&totals));
             cells
@@ -285,6 +308,24 @@ pub(crate) fn write_detailed(
 
     let all = all_totals(sessions);
     write_periods(out, sessions, &all, colors)?;
+    write_section(
+        out,
+        Section {
+            title: "Model families",
+            header: &[
+                "family",
+                "sessions",
+                "with usage",
+                "tokens",
+                "cost usd",
+                "cost per 1M tokens",
+            ],
+            numeric_from: 1,
+            rows: model_family_rows(models),
+            total: None,
+        },
+        colors,
+    )?;
     write_section(
         out,
         Section {
@@ -560,9 +601,9 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(
-            cells_of(&lines, "gpt"),
-            ["gpt", "1", "1", "1000000", "2.00", "2.000"],
-            "the model row groups by prefix and shows counts, tokens, cost and cost per million"
+            cells_of(&lines, "gpt-x"),
+            ["gpt-x", "1", "1", "1000000", "2.00", "2.000"],
+            "the model row shows counts, tokens, cost and cost per million"
         );
     }
 
@@ -588,10 +629,30 @@ mod tests {
                 ..session_on(date(2026, 10, 8), 200)
             },
         ];
-        let rows = model_rows(&sessions);
-        assert_eq!(rows[0], ["gpt", "2", "2", "2000000", "4.00", "2.000"]);
-        assert!(rows.iter().any(|row| row[0] == "deepseek" && row[1] == "1"));
-        assert!(rows.iter().any(|row| row[0] == "gemini" && row[1] == "1"));
+        let families = model_family_rows(&sessions);
+        assert_eq!(families[0], ["gpt", "2", "2", "2000000", "4.00", "2.000"]);
+        assert!(
+            families
+                .iter()
+                .any(|row| row[0] == "deepseek" && row[1] == "1")
+        );
+        assert!(
+            families
+                .iter()
+                .any(|row| row[0] == "gemini" && row[1] == "1")
+        );
+
+        let models = model_rows(&sessions);
+        let names: Vec<&str> = models.iter().map(|row| row[0].as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "DeepSeek-V4.1-Flash",
+                "google/gemini-4-argon",
+                "gpt-5.4",
+                "gpt-6.1-sol"
+            ]
+        );
     }
 
     #[test]
