@@ -64,16 +64,26 @@ fn model_rows(sessions: &[Session]) -> Vec<Vec<String>> {
         .collect()
 }
 
+/// Normalizes a project path by stripping trailing slashes while keeping `"/"` intact.
+fn normalize_project(project: &str) -> &str {
+    let trimmed = project.trim_end_matches('/');
+    if trimmed.is_empty() { "/" } else { trimmed }
+}
+
 /// Rows for the Top projects table: the busiest projects, at most `TOP_PROJECTS` of them.
 fn project_rows(sessions: &[Session]) -> Vec<Vec<String>> {
-    ranked(group_by(sessions, |s| s.project.clone()))
-        .into_iter()
-        .take(TOP_PROJECTS)
-        .map(|(project, totals)| {
-            let label = project.unwrap_or_else(|| "(unknown)".to_owned());
-            summary_cells(shorten(&label, PROJECT_WIDTH), &totals)
-        })
-        .collect()
+    ranked(group_by(sessions, |s| {
+        s.project
+            .as_deref()
+            .map(|project| normalize_project(project).to_owned())
+    }))
+    .into_iter()
+    .take(TOP_PROJECTS)
+    .map(|(project, totals)| {
+        let label = project.unwrap_or_else(|| "(unknown)".to_owned());
+        summary_cells(shorten(&label, PROJECT_WIDTH), &totals)
+    })
+    .collect()
 }
 
 /// Cells for a group in the summary tables: label, sessions, with usage, tokens, cost.
@@ -579,6 +589,31 @@ mod tests {
             "the busiest project is listed first"
         );
         assert!(rows.iter().all(|row| row[0] != "/work/p10"), "{rows:?}");
+    }
+
+    #[test]
+    fn project_rows_merges_trailing_slash_variants_and_keeps_root() {
+        let sessions = [
+            Session {
+                project: Some("/work/zipper".to_owned()),
+                ..session_on(date(2026, 10, 5), 10)
+            },
+            Session {
+                project: Some("/work/zipper/".to_owned()),
+                ..session_on(date(2026, 10, 6), 20)
+            },
+            Session {
+                project: Some("/".to_owned()),
+                ..session_on(date(2026, 10, 7), 5)
+            },
+        ];
+        let rows = project_rows(&sessions);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[0][0], "/work/zipper");
+        assert_eq!(rows[0][1], "2");
+        assert_eq!(rows[0][3], "30");
+        assert_eq!(rows[1][0], "/");
+        assert_eq!(rows[1][1], "1");
     }
 
     #[test]

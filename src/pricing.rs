@@ -21,10 +21,11 @@ pub fn price_sessions(sessions: &mut [Session], prices: &PriceBook, multipliers:
             continue;
         }
         if session.source == Source::Droid {
-            let (Some(key), Some(multiplier)) = (
-                multipliers::list_key(model),
-                multipliers.multiplier_at(model, session.started),
-            ) else {
+            let Some(key) = multipliers::list_key(model).or_else(|| established_vendor_key(model))
+            else {
+                continue;
+            };
+            let Some(multiplier) = multipliers.multiplier_at(model, session.started) else {
                 continue;
             };
             let Some(rate) = prices.exact_rate_at(key, session.started) else {
@@ -41,14 +42,28 @@ pub fn price_sessions(sessions: &mut [Session], prices: &PriceBook, multipliers:
     }
 }
 
+/// Established-vendor `LiteLLM` key for Droid models lacking a first-party entry.
+fn established_vendor_key(model: &str) -> Option<&'static str> {
+    match model {
+        "deepseek-v4.1-flash" | "deepseek-v4.1-flash-1017" => {
+            Some("vertex_ai/deepseek-ai/deepseek-v4.1-flash-1017-maas")
+        }
+        _ => None,
+    }
+}
+
 fn base_model(model: &str) -> &str {
-    if let Some((base, "low" | "medium" | "high" | "xhigh")) = model.rsplit_once('-')
-        && matches!(
-            base,
-            "gemini-4-hydrogen" | "gemini-helium" | "gemini-3.8-flash"
-        )
+    let trimmed = if let Some((base, "low" | "medium" | "high" | "xhigh")) = model.rsplit_once('-')
     {
-        return base;
+        base.strip_suffix("-tiered").unwrap_or(base)
+    } else {
+        model
+    };
+    if matches!(
+        trimmed,
+        "gemini-4-hydrogen" | "gemini-helium" | "gemini-3.8-flash"
+    ) {
+        return trimmed;
     }
     model
 }
@@ -253,6 +268,22 @@ mod tests {
             Some(0.0),
             "a recorded cost is kept even when the book has a rate"
         );
+    }
+
+    #[test]
+    fn base_model_strips_tiered_effort_suffix_and_vendor_key_maps_deepseek() {
+        assert_eq!(base_model("gemini-helium-tiered-xhigh"), "gemini-helium");
+        assert_eq!(base_model("gemini-4-hydrogen-high"), "gemini-4-hydrogen");
+        assert_eq!(base_model("other-tiered-high"), "other-tiered-high");
+        assert_eq!(
+            established_vendor_key("deepseek-v4.1-flash"),
+            Some("vertex_ai/deepseek-ai/deepseek-v4.1-flash-1017-maas")
+        );
+        assert_eq!(
+            established_vendor_key("deepseek-v4.1-flash-1017"),
+            Some("vertex_ai/deepseek-ai/deepseek-v4.1-flash-1017-maas")
+        );
+        assert_eq!(established_vendor_key("unknown"), None);
     }
 
     #[test]
