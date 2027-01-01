@@ -1,4 +1,4 @@
-//! Session aggregation: totals by key, weekly buckets, ranking, and week-over-week change.
+//! Session aggregation: totals by key, weekly and monthly buckets, ranking, and period-over-period change.
 
 use std::collections::BTreeMap;
 
@@ -57,32 +57,52 @@ pub fn week_start(date: Date) -> Date {
     date.checked_sub(back.days()).unwrap_or(date)
 }
 
-/// Totals for each week from the first to the last week with a session, in order. Empty weeks in between appear with zero totals.
-#[must_use]
-pub fn weekly(sessions: &[Session]) -> Vec<(Date, Totals)> {
-    let mut by_week: BTreeMap<Date, Totals> = BTreeMap::new();
+fn buckets(
+    sessions: &[Session],
+    start: impl Fn(Date) -> Date,
+    next: impl Fn(Date) -> Result<Date, jiff::Error>,
+) -> Vec<(Date, Totals)> {
+    let mut by_bucket: BTreeMap<Date, Totals> = BTreeMap::new();
     for session in sessions {
-        by_week
-            .entry(week_start(
+        by_bucket
+            .entry(start(
                 session.started.to_zoned(jiff::tz::TimeZone::UTC).date(),
             ))
             .or_default()
             .add_session(session);
     }
-    let (Some(&first), Some(&last)) = (by_week.keys().next(), by_week.keys().next_back()) else {
+    let (Some(&first), Some(&last)) = (by_bucket.keys().next(), by_bucket.keys().next_back())
+    else {
         return Vec::new();
     };
 
-    let mut weeks = Vec::new();
-    let mut week = first;
-    while week <= last {
-        weeks.push((week, by_week.get(&week).cloned().unwrap_or_default()));
-        let Ok(next) = week.checked_add(7.days()) else {
+    let mut rows = Vec::new();
+    let mut current = first;
+    while current <= last {
+        rows.push((
+            current,
+            by_bucket.get(&current).cloned().unwrap_or_default(),
+        ));
+        let Ok(step) = next(current) else {
             break;
         };
-        week = next;
+        current = step;
     }
-    weeks
+    rows
+}
+
+/// Totals for each week from the first to the last week with a session, in order. Empty weeks in between appear with zero totals.
+#[must_use]
+pub fn weekly(sessions: &[Session]) -> Vec<(Date, Totals)> {
+    buckets(sessions, week_start, |date| date.checked_add(7.days()))
+}
+
+/// Totals for each calendar month from the first to the last month with a session, in order. Empty months in between appear with zero totals.
+#[must_use]
+pub fn monthly(sessions: &[Session]) -> Vec<(Date, Totals)> {
+    buckets(sessions, Date::first_of_month, |date| {
+        date.checked_add(1.month())
+    })
 }
 
 /// Totals for each key that `key` returns for a session.
@@ -260,6 +280,41 @@ mod tests {
     }
 
     #[test]
+    fn monthly_splits_at_month_midnight_utc_and_fills_gaps() {
+        let sessions = [
+            Session {
+                started: parse_timestamp("2026-10-31T18:59:59-05:00").unwrap(),
+                ..session_on(date(2026, 10, 31), 100)
+            },
+            Session {
+                started: parse_timestamp("2026-10-31T19:00:00-05:00").unwrap(),
+                ..session_on(date(2026, 11, 1), 200)
+            },
+            session_on(date(2027, 1, 15), 300),
+        ];
+        let months = monthly(&sessions);
+        let starts: Vec<Date> = months.iter().map(|(start, _)| *start).collect();
+        assert_eq!(
+            starts,
+            [
+                date(2026, 10, 1),
+                date(2026, 11, 1),
+                date(2026, 12, 1),
+                date(2027, 1, 1),
+            ]
+        );
+        assert_eq!(months[0].1.tokens.input, 100);
+        assert_eq!(months[1].1.tokens.input, 200);
+        assert_eq!(months[2].1, Totals::default());
+        assert_eq!(months[3].1.tokens.input, 300);
+    }
+
+    #[test]
+    fn monthly_is_empty_without_sessions() {
+        assert_eq!(monthly(&[]), Vec::new(), "no sessions give no monthly rows");
+    }
+
+    #[test]
     fn change_percent_needs_a_previous_value() {
         assert_eq!(
             change_percent(0, 5),
@@ -414,6 +469,39 @@ mod tests {
             }
             for pair in weeks.windows(2) {
                 prop_assert_eq!(pair[1].0.duration_since(pair[0].0).as_hours() / 24, 7);
+            }
+        }
+
+        #[test]
+        fn monthly_totals_conserve_sessions_and_tokens(
+            inputs in prop::collection::vec((0u32..800, 0u64..1_000_000), 0..60),
+        ) {
+            let sessions: Vec<Session> = inputs
+                .iter()
+                .map(|(offset, tokens)| session_at_offset(*offset, *tokens))
+                .collect();
+            let months = monthly(&sessions);
+
+            let counted: u64 = months.iter().map(|(_, totals)| totals.sessions).sum();
+            let tokens: u64 = months.iter().map(|(_, totals)| totals.tokens.total()).sum();
+            prop_assert_eq!(counted, as_u64(sessions.len()));
+            prop_assert_eq!(tokens, sessions.iter().map(|s| s.tokens.total()).sum::<u64>());
+        }
+
+        #[test]
+        fn months_are_consecutive_firsts(
+            inputs in prop::collection::vec((0u32..800, 0u64..10), 1..60),
+        ) {
+            let sessions: Vec<Session> = inputs
+                .iter()
+                .map(|(offset, tokens)| session_at_offset(*offset, *tokens))
+                .collect();
+            let months = monthly(&sessions);
+            for (start, _) in &months {
+                prop_assert_eq!(start.day(), 1);
+            }
+            for pair in months.windows(2) {
+                prop_assert_eq!(pair[0].0.checked_add(1.month()).ok(), Some(pair[1].0));
             }
         }
 

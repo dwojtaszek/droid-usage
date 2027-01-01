@@ -1,4 +1,4 @@
-//! Report: totals by source, weekly trend, models, and top projects, as terminal tables.
+//! Report: totals by source, weekly and monthly trends, models, and top projects, as terminal tables.
 
 use std::io::{self, Write};
 
@@ -7,8 +7,10 @@ use comfy_table::{Attribute, Cell, CellAlignment, Color, ContentArrangement, Tab
 use console::Style;
 use unicode_width::UnicodeWidthStr;
 
+use jiff::civil::Date;
+
 use crate::model::{Session, count_f64};
-use crate::summary::{Totals, all_totals, change_percent, group_by, ranked, weekly};
+use crate::summary::{Totals, all_totals, change_percent, group_by, monthly, ranked, weekly};
 
 /// Rows in the Top projects table. A larger value makes only that table longer.
 const TOP_PROJECTS: usize = 10;
@@ -85,8 +87,8 @@ fn summary_cells(label: String, totals: &Totals) -> Vec<String> {
     ]
 }
 
-/// Cells for one row of the weekly table. `change` is the percent change from the week before.
-fn weekly_cells(label: &str, totals: &Totals, change: &str) -> Vec<String> {
+/// Cells for one row of a period (weekly or monthly) table. `change` is the percent change from the period before.
+fn period_cells(label: &str, totals: &Totals, change: &str) -> Vec<String> {
     vec![
         label.to_owned(),
         totals.sessions.to_string(),
@@ -256,7 +258,7 @@ pub(crate) fn write_detailed(
     )?;
 
     let all = all_totals(sessions);
-    write_weeks(out, sessions, colors, &all)?;
+    write_periods(out, sessions, &all, colors)?;
     write_section(
         out,
         Section {
@@ -306,57 +308,93 @@ pub(crate) fn write_detailed(
     Ok(())
 }
 
-fn write_weeks(
+fn write_periods(
     out: &mut impl Write,
     sessions: &[Session],
-    colors: Colors,
     all: &Totals,
+    colors: Colors,
 ) -> io::Result<()> {
-    let has_amp = sessions
+    let input = if sessions
         .iter()
-        .any(|s| s.source == crate::model::Source::Amp);
-    let weeks = weekly(sessions);
-    let mut week_rows = Vec::new();
-    for (index, (week, totals)) in weeks.iter().enumerate() {
-        let change = index
-            .checked_sub(1)
-            .and_then(|prev| change_percent(weeks[prev].1.tokens.total(), totals.tokens.total()))
-            .map_or_else(|| "-".to_owned(), |pct| format!("{pct:+.1}%"));
-        week_rows.push(weekly_cells(&week.to_string(), totals, &change));
-    }
-    let total = (!weeks.is_empty()).then(|| weekly_cells("total", all, "-"));
+        .any(|s| s.source == crate::model::Source::Amp)
+    {
+        "input + Amp total"
+    } else {
+        "input"
+    };
+    let week_header = [
+        "week",
+        "sessions",
+        "with usage",
+        input,
+        "output",
+        "cache read",
+        "tokens",
+        "cost usd",
+        "change",
+    ];
+    let month_header = [
+        "month",
+        "sessions",
+        "with usage",
+        input,
+        "output",
+        "cache read",
+        "tokens",
+        "cost usd",
+        "change",
+    ];
     write_section(
         out,
-        Section {
-            title: "Weekly (weeks start Monday, UTC)",
-            header: &[
-                "week",
-                "sessions",
-                "with usage",
-                if has_amp {
-                    "input + Amp total"
-                } else {
-                    "input"
-                },
-                "output",
-                "cache read",
-                "tokens",
-                "cost usd",
-                "change",
-            ],
-            numeric_from: 1,
-            rows: week_rows,
-            total,
-        },
+        period_section(
+            "Weekly (weeks start Monday, UTC)",
+            &week_header,
+            &weekly(sessions),
+            |week| week.to_string(),
+            all,
+        ),
         colors,
     )?;
+    write_section(
+        out,
+        period_section(
+            "Monthly (UTC)",
+            &month_header,
+            &monthly(sessions),
+            |month| month.strftime("%Y-%m").to_string(),
+            all,
+        ),
+        colors,
+    )
+}
 
-    Ok(())
+fn period_section<'a>(
+    title: &'static str,
+    header: &'a [&'static str],
+    periods: &[(Date, Totals)],
+    format_label: impl Fn(Date) -> String,
+    all: &Totals,
+) -> Section<'a> {
+    let mut rows = Vec::new();
+    for (index, (period, totals)) in periods.iter().enumerate() {
+        let change = index
+            .checked_sub(1)
+            .and_then(|prev| change_percent(periods[prev].1.tokens.total(), totals.tokens.total()))
+            .map_or_else(|| "-".to_owned(), |pct| format!("{pct:+.1}%"));
+        rows.push(period_cells(&format_label(*period), totals, &change));
+    }
+    let total = (!periods.is_empty()).then(|| period_cells("total", all, "-"));
+    Section {
+        title,
+        header,
+        numeric_from: 1,
+        rows,
+        total,
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use jiff::civil::Date;
     use proptest::prelude::{prop_assert, prop_assert_eq, proptest};
 
     use super::*;
@@ -582,6 +620,60 @@ mod tests {
             last_week + 1,
             "the total row comes right after the last week row"
         );
+    }
+
+    #[test]
+    fn monthly_table_shows_month_labels_change_and_total_row() {
+        let sessions = [
+            session_on(date(2026, 10, 5), 100),
+            Session {
+                cost_usd: Some(0.5),
+                ..session_on(date(2026, 12, 1), 150)
+            },
+        ];
+        let mut out = Vec::new();
+        write_report(&mut out, &sessions, Colors::Off).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(text.contains("Monthly (UTC)"));
+        assert_eq!(
+            cells_of(&lines, "2026-10"),
+            ["2026-10", "1", "1", "100", "0", "0", "100", "-", "-"]
+        );
+        assert_eq!(
+            cells_of(&lines, "2026-11"),
+            ["2026-11", "0", "0", "0", "0", "0", "0", "-", "-100.0%"]
+        );
+        assert_eq!(
+            cells_of(&lines, "2026-12"),
+            ["2026-12", "1", "1", "150", "0", "0", "150", "0.50", "-"]
+        );
+        let last_month = lines
+            .iter()
+            .position(|line| line.contains("2026-12") && cells(line).first() == Some(&"2026-12"))
+            .unwrap();
+        let total_after_month = lines[last_month + 1..].first().unwrap();
+        assert_eq!(
+            cells(total_after_month),
+            ["total", "2", "2", "250", "0", "0", "250", "0.50", "-"]
+        );
+    }
+
+    #[test]
+    fn monthly_header_labels_amp_total_when_amp_is_present() {
+        let sessions = [Session {
+            source: Source::Amp,
+            ..session_on(date(2026, 10, 5), 100)
+        }];
+        let mut out = Vec::new();
+        write_report(&mut out, &sessions, Colors::Off).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let month_header = text
+            .lines()
+            .skip_while(|line| !line.contains("Monthly (UTC)"))
+            .find(|line| line.contains("month"))
+            .unwrap();
+        assert!(month_header.contains("input + Amp total"), "{month_header}");
     }
 
     #[test]
