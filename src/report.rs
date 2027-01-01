@@ -299,7 +299,16 @@ pub(crate) fn write_detailed(
     models: &[Session],
     colors: Colors,
 ) -> io::Result<()> {
-    let sources = ranked(group_by(sessions, |s| s.source.to_string()))
+    let mut source_rows: Vec<(String, Totals)> = group_by(sessions, |s| s.source.to_string())
+        .into_iter()
+        .collect();
+    source_rows.sort_by(|a, b| {
+        (b.1.priced > 0)
+            .cmp(&(a.1.priced > 0))
+            .then_with(|| b.1.cost_usd.total_cmp(&a.1.cost_usd))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    let sources = source_rows
         .into_iter()
         .map(|(name, totals)| summary_cells(name, &totals))
         .collect();
