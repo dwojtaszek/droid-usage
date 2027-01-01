@@ -51,9 +51,21 @@ fn per_million(totals: &Totals) -> String {
     }
 }
 
-/// Rows for the Models table: the summary cells plus the cost per million tokens.
+/// Groups a model ID by its lowercase prefix (after any provider `/` and before the first `-`).
+fn model_family(model: &str) -> String {
+    let bare = model.rsplit('/').next().unwrap_or(model);
+    let prefix = bare.split('-').next().unwrap_or(bare);
+    let lower = prefix.to_ascii_lowercase();
+    if lower.is_empty() {
+        model.to_owned()
+    } else {
+        lower
+    }
+}
+
+/// Rows for the Models table: sessions grouped by model family prefix, plus the cost per million tokens.
 fn model_rows(sessions: &[Session]) -> Vec<Vec<String>> {
-    ranked(group_by(sessions, |s| s.model.clone()))
+    ranked(group_by(sessions, |s| s.model.as_deref().map(model_family)))
         .into_iter()
         .map(|(model, totals)| {
             let label = model.unwrap_or_else(|| "(unknown)".to_owned());
@@ -548,10 +560,38 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(
-            cells_of(&lines, "gpt-x"),
-            ["gpt-x", "1", "1", "1000000", "2.00", "2.000"],
-            "the model row shows counts, tokens, cost and cost per million"
+            cells_of(&lines, "gpt"),
+            ["gpt", "1", "1", "1000000", "2.00", "2.000"],
+            "the model row groups by prefix and shows counts, tokens, cost and cost per million"
         );
+    }
+
+    #[test]
+    fn model_family_groups_variants_by_lowercase_prefix() {
+        let sessions = [
+            Session {
+                model: Some("gpt-6.1-sol".to_owned()),
+                cost_usd: Some(1.0),
+                ..session_on(date(2026, 10, 5), 1_000_000)
+            },
+            Session {
+                model: Some("gpt-5.4".to_owned()),
+                cost_usd: Some(3.0),
+                ..session_on(date(2026, 10, 6), 1_000_000)
+            },
+            Session {
+                model: Some("google/gemini-4-argon".to_owned()),
+                ..session_on(date(2026, 10, 7), 100)
+            },
+            Session {
+                model: Some("DeepSeek-V4.1-Flash".to_owned()),
+                ..session_on(date(2026, 10, 8), 200)
+            },
+        ];
+        let rows = model_rows(&sessions);
+        assert_eq!(rows[0], ["gpt", "2", "2", "2000000", "4.00", "2.000"]);
+        assert!(rows.iter().any(|row| row[0] == "deepseek" && row[1] == "1"));
+        assert!(rows.iter().any(|row| row[0] == "gemini" && row[1] == "1"));
     }
 
     #[test]
