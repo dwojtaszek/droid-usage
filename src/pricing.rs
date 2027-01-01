@@ -34,11 +34,27 @@ pub fn price_sessions(sessions: &mut [Session], prices: &PriceBook, multipliers:
             session.cost_usd = Some(prices::cost_usd(&session.tokens, &rate) * multiplier)
                 .filter(|c| c.is_finite());
         } else if session.cost_usd.is_none()
-            && let Some(rate) = prices.rate_at(base_model(model), session.started)
+            && let Some(rate) = prices
+                .rate_at(base_model(model), session.started)
+                .or_else(|| official_fallback_rate(model))
         {
             session.cost_usd =
                 Some(prices::cost_usd(&session.tokens, &rate)).filter(|c| c.is_finite());
         }
+    }
+}
+
+/// Official vendor API rates for models not yet present in the `LiteLLM` snapshot.
+fn official_fallback_rate(model: &str) -> Option<prices::Rate> {
+    match model {
+        // Source: https://subq.ai/ ($0.10 input, $0.50 output, $0.01 cache read per 1M tokens).
+        "subq-savant-1.5" => Some(prices::Rate {
+            input: 1e-7,
+            output: 5e-7,
+            cache_read: 1e-8,
+            cache_write: 0.0,
+        }),
+        _ => None,
     }
 }
 
@@ -284,6 +300,16 @@ mod tests {
             Some("vertex_ai/deepseek-ai/deepseek-v4.1-flash-1017-maas")
         );
         assert_eq!(established_vendor_key("unknown"), None);
+        assert_eq!(
+            official_fallback_rate("subq-savant-1.5"),
+            Some(Rate {
+                input: 1e-7,
+                output: 5e-7,
+                cache_read: 1e-8,
+                cache_write: 0.0,
+            })
+        );
+        assert_eq!(official_fallback_rate("unknown"), None);
     }
 
     #[test]
