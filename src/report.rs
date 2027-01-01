@@ -86,10 +86,19 @@ fn model_rows(sessions: &[Session]) -> Vec<Vec<String>> {
         .collect()
 }
 
-/// Rows for the Model families table: sessions grouped by lowercase prefix, plus cost per million tokens.
+/// Rows for the Model families table: sessions grouped by lowercase prefix, ordered by tokens descending.
 fn model_family_rows(sessions: &[Session]) -> Vec<Vec<String>> {
-    ranked(group_by(sessions, |s| s.model.as_deref().map(model_family)))
-        .into_iter()
+    let mut rows: Vec<(Option<String>, Totals)> =
+        group_by(sessions, |s| s.model.as_deref().map(model_family))
+            .into_iter()
+            .collect();
+    rows.sort_by(|a, b| {
+        b.1.tokens
+            .total()
+            .cmp(&a.1.tokens.total())
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    rows.into_iter()
         .map(|(family, totals)| {
             let label = family.unwrap_or_else(|| "(unknown)".to_owned());
             let mut cells = summary_cells(label, &totals);
